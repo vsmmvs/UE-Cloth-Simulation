@@ -1,0 +1,34 @@
+﻿{
+	"FileVersion": 3,
+	"Version": 10301,
+	"VersionName": "1.3.1",
+	"FriendlyName": "UE Cloth Simulation (UCS)",
+	"Description": "UCS 骨骼布料、骨骼弹簧、骨链互碰撞、网格布料与骨骼布料离线烘焙插件（中文版）。",
+	"Category": "Animation",
+	"CreatedBy": "vsmmvs",
+	"CreatedByURL": "https://github.com/vsmmvs",
+	"DocsURL": "https://github.com/vsmmvs/UE-Cloth-Simulation",
+	"MarketplaceURL": "",
+	"SupportURL": "https://github.com/vsmmvs/UE-Cloth-Simulation/issues",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "UCSBones",
+			"Type": "Runtime",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		},
+		{
+			"Name": "UCSBonesEditor",
+			"Type": "UncookedOnly",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	]
+}

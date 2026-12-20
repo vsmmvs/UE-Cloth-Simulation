@@ -1,0 +1,22 @@
+# Unreal Engine plugin build artifacts
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.vs/
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.dll
+*.log
+*.tmp
+Thumbs.db
+.DS_Store
