@@ -48,7 +48,9 @@ public:
             const auto& Mesh = Object->GetSkeletalMeshRenderData();
             const int32 LOD = Object->GetLOD();
             if (Data->LOD != LOD || !Mesh.LODRenderData.IsValidIndex(LOD) || Mesh.PendingFirstLODIdx > LOD ||
-                Mesh.LODRenderData[LOD].GetNumVertices() != Data->Positions.Num()) continue;
+                Mesh.LODRenderData[LOD].GetNumVertices() != Data->Positions.Num() ||
+                Data->Positions.IsEmpty() || Data->Tangents.Num() != 2 * Data->Positions.Num() ||
+                FSkeletalMeshDeformerHelpers::GetIndexOfFirstAvailableSection(Object, LOD) == INDEX_NONE) continue;
             if (Data->bHoldSample)
             {
                 if (Data->SubmittedObject == Object && Data->SubmittedLifetime.Pin() == Request.Lifetime) continue;

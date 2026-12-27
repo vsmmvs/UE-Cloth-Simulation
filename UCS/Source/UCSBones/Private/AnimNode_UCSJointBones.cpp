@@ -2,6 +2,7 @@
 
 #include "AnimNode_UCSJointBones.h"
 #include "UCSBonePhysicsPreset.h"
+#include "UCSContactGeometry.h"
 #include "Animation/AnimInstanceProxy.h"
 
 #if WITH_EDITOR
@@ -86,6 +87,96 @@ void FAnimNode_UCSJointBones::InitializeBoneReferences(const FBoneContainer& Bon
         Seen.Add(Key);
         Pairs.Add(Key);
     }
+    // A pair of nested surfaces may have much less room than the authored
+    // sum of radii, especially near pinned waistbands. Use the reference
+    // skeleton, never the first animation sample (which may be intersecting).
+    // Do not transfer a tight clearance to unrelated partners of a third layer.
+    for (auto& Group : Runtime) Group.BindClearance.SetNum(Runtime.Num());
+    for (FIntPoint Pair : Pairs)
+    {
+        FGroupRuntime& A=Runtime[Pair.X];
+        FGroupRuntime& B=Runtime[Pair.Y];
+        if (A.GetNode().Mode!=EUCSBoneMode::BoneCloth || B.GetNode().Mode!=EUCSBoneMode::BoneCloth ||
+            A.GetNode().Faces.IsEmpty() || B.GetNode().Faces.IsEmpty()) continue;
+        using namespace UCSMesh::ContactGeometry;
+        auto Limits=[&](FGroupRuntime& G)->TArray<float>&
+        {
+            return G.BindClearance[&G==&A?Pair.Y:Pair.X];
+        };
+        auto Rest=[&](FGroupRuntime& G)
+        {
+            const auto& Node=G.GetNode();
+            Limits(G).Init(TNumericLimits<float>::Max(),Node.Particles.Num()+G.ContactEdges.Num()+Node.Faces.Num());
+            TArray<FVector3f> Result;
+            for (const auto& P : Node.Particles)
+            {
+                FTransform T=Bones.GetRefPoseTransform(P.Bone);
+                for (auto Parent=Bones.GetParentBoneIndex(P.Bone); Parent.IsValid(); Parent=Bones.GetParentBoneIndex(Parent))
+                    T*=Bones.GetRefPoseTransform(Parent);
+                Result.Add(FVector3f(T.GetLocation()));
+            }
+            return Result;
+        };
+        const auto X=Rest(A), Y=Rest(B);
+        auto Record=[](float& Left,float& Right,float Gap)
+        {
+            // Keep a small positive target at exact coincidences.
+            Gap=FMath::Max(.1f,Gap);
+            Left=FMath::Min(Left,Gap);
+            Right=FMath::Min(Right,Gap);
+        };
+        auto Points=[&](FGroupRuntime& G,FGroupRuntime& H,const auto& P,const auto& Q)
+        {
+            const auto& Faces=H.GetNode().Faces;
+            for (int32 I=0; I<P.Num(); ++I)
+                for (int32 J=0; J<Faces.Num(); ++J)
+                {
+                    const auto F=Faces[J];
+                    const auto W=TriangleWeights(P[I],Q[F.X],Q[F.Y],Q[F.Z]);
+                    Record(Limits(G)[I],Limits(H)[Q.Num()+H.ContactEdges.Num()+J],
+                        (P[I]-WeightedPoint(W,Q[F.X],Q[F.Y],Q[F.Z])).Size());
+                }
+        };
+        Points(A,B,X,Y); Points(B,A,Y,X);
+        for (int32 I=0; I<A.ContactEdges.Num(); ++I)
+            for (int32 J=0; J<B.ContactEdges.Num(); ++J)
+            {
+                const auto E=A.ContactEdges[I], F=B.ContactEdges[J];
+                const auto ST=SegmentParameters(X[E.X],X[E.Y],Y[F.X],Y[F.Y],1.e-4f);
+                Record(Limits(A)[X.Num()+I],Limits(B)[Y.Num()+J],
+                    (FMath::Lerp(X[E.X],X[E.Y],ST.X)-FMath::Lerp(Y[F.X],Y[F.Y],ST.Y)).Size());
+            }
+        // The skinned hem commonly extends beyond the last sampled joint.
+        // Leave room for the requested radius to separate the free end by
+        // a fraction of a local segment. Use each chain's own length:
+        // a shorter chain may never reach a global normalized depth of 1.
+        auto AllowHem=[&](FGroupRuntime& G,const auto& Positions)
+        {
+            const auto& N=G.GetNode();
+            TArray<float> Length,Extra;
+            Length.Init(0.f,N.Particles.Num());
+            Extra.Init(0.f,N.Particles.Num());
+            for (const auto& P : N.Particles)
+                Length[P.Root]=FMath::Max(Length[P.Root],P.Depth);
+            for (int32 I=0; I<N.Particles.Num(); ++I)
+            {
+                const auto& P=N.Particles[I];
+                if (P.Parent==INDEX_NONE || Length[P.Root]<=UE_SMALL_NUMBER) continue;
+                const float U=P.Depth/Length[P.Root];
+                const float Segment=(Positions[I]-Positions[P.Parent]).Size();
+                // Half a segment is the sampling radius at the free end.
+                // This is an upper bound; never add to the authored target.
+                Extra[I]=.5f*Segment*U*U*U;
+            }
+            int32 Slot=0;
+            for (float Value : Extra) Limits(G)[Slot++]+=Value;
+            for (auto E : G.ContactEdges)
+                Limits(G)[Slot++]+=.5f*(Extra[E.X]+Extra[E.Y]);
+            for (auto F : N.Faces)
+                Limits(G)[Slot++]+=(Extra[F.X]+Extra[F.Y]+Extra[F.Z])/3.f;
+        };
+        AllowHem(A,X); AllowHem(B,Y);
+    }
     ResetDynamics(ETeleportType::ResetPhysics);
 }
 
@@ -132,6 +223,9 @@ void FAnimNode_UCSJointBones::SolveMutualContacts(TArray<FAnimNode_UCSBones::FSi
         Group.ContactPredicted=Group.ContactPositions;
         auto& Input=ContactInputs[Index];
         Input.Position=Group.ContactPositions;
+        Input.BindClearanceCm=Group.BindClearance;
+        Input.BindScale=float(Frame.Scale);
+        Input.bBoneClothSurface=Node.Mode==EUCSBoneMode::BoneCloth;
         Input.PhysicalPosition=Group.ContactOld;
         Input.Friction=Group.ContactFriction;
         Input.Fixed=Group.ContactFixed;
@@ -150,6 +244,7 @@ void FAnimNode_UCSJointBones::SolveMutualContacts(TArray<FAnimNode_UCSBones::FSi
         const bool bSpring=Node.Mode==EUCSBoneMode::BoneSpring;
         const bool bBody=!(bDisplay?Frame.FrameShapes:Frame.Shapes).IsEmpty();
         const bool bCrossChain=!bDisplay && Node.MaxCrossChainDistance>0 && !Node.Links.IsEmpty();
+        Frame.ProjectionRegions.Reset();
         if (bSpring || bBody || bCrossChain)
             Input.ProjectStaticSurface=[&Group,&Node,&Frame,bDisplay,bSpring](TArrayView<FVector3f> Points,TBitArray<>& Dirty)
             {
@@ -173,13 +268,15 @@ void FAnimNode_UCSJointBones::SolveMutualContacts(TArray<FAnimNode_UCSBones::FSi
                         [&](int32 Particle)->const FVector& { return PositionAt(Particle); },
                         [&](int32 Particle,const FVector& Delta)
                         {
-                            if (bDisplay) Frame.Display[Particle]+=Delta*Frame.DisplayWeight;
+                            if (bDisplay) Frame.Display[Particle]+=Delta;
                             else
                             {
                                 auto& P=Node.Particles[Particle];
-                                P.Position+=Delta; P.Previous+=Delta; P.StepStart+=Delta;
+                                // This is a trial iterate. Reconstruct history once from
+                                // the final net motion after both projections.
+                                P.Position+=Delta;
                             }
-                        },true);
+                        },&Frame.ProjectionRegions);
                 }
                 for (int32 Particle=0; Particle<Points.Num(); ++Particle)
                     if (!Group.ContactFixed[Particle])
@@ -205,8 +302,23 @@ void FAnimNode_UCSJointBones::SolveMutualContacts(TArray<FAnimNode_UCSBones::FSi
         {
             const FVector Delta(Group.ContactPositions[Particle]-Group.ContactPredicted[Particle]);
             const FVector Result=Group.ContactWorldPredicted[Particle]+Delta;
-            if (bDisplay) Frame.Display[Particle]=Result;
-            else Node.Particles[Particle].Position=Result;
+            if (bDisplay)
+                Frame.Display[Particle]=Node.Mode==EUCSBoneMode::BoneSpring ? Result :
+                    Group.ContactWorldPredicted[Particle]+Delta*Frame.DisplayWeight;
+            else
+            {
+                auto& P=Node.Particles[Particle];
+                P.Position=Result;
+                if (Node.Mode==EUCSBoneMode::BoneCloth && !Delta.IsNearlyZero(1.e-8))
+                {
+                    // Cancel at most the incoming normal travel. Preserve tangential
+                    // inertia and keep depenetration out of display extrapolation.
+                    const FVector Travel=Group.ContactWorldPredicted[Particle]-P.Previous;
+                    const double Absorbed=FMath::Clamp(-Travel.Dot(Delta)/Delta.SquaredLength(),0.,1.);
+                    P.Previous+=Delta*(1.-Absorbed);
+                    P.StepStart+=Delta;
+                }
+            }
             bMoved |= !Delta.IsNearlyZero(1.e-8);
         }
         if (bMoved && Node.Mode==EUCSBoneMode::BoneSpring) Node.ReconcileMutualSpring(Frame,bDisplay);

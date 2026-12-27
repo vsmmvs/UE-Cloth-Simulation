@@ -26,6 +26,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "Engine/SkeletalMesh.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopedSlowTask.h"
 #include "ObjectTools.h"
@@ -120,7 +121,19 @@ bool HasConnectedSlot(UAnimBlueprint* AnimBP, FName SlotName)
 UAnimBlueprint* BuildTransientPostProcessClone(UAnimBlueprint* SourceAnimBP)
 {
 	if (!SourceAnimBP) return nullptr;
-	UAnimBlueprint* CloneBP = DuplicateObject<UAnimBlueprint>(SourceAnimBP, GetTransientPackage());
+	// Reinstancing can leave a same-named generated class or CDO in the
+	// shared transient package. Give this in-memory compile its own namespace.
+	const FString TempName = TEXT("UCSBake_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	UPackage* TempPackage = CreatePackage(*(TEXT("/Temp/") + TempName));
+	TempPackage->SetFlags(RF_Transient);
+	UAnimBlueprint* CloneBP = nullptr;
+	{
+		// Mutual targets refer to NodeGuid. Normal Blueprint duplication
+		// regenerates the nodes but leaves those serialized references stale.
+		FBlueprintDuplicationScopeFlags PreserveIds(FBlueprintDuplicationScopeFlags::bStaticFlags |
+			FBlueprintDuplicationScopeFlags::TheSameNodeGuid);
+		CloneBP = DuplicateObject<UAnimBlueprint>(SourceAnimBP, TempPackage, FName(*TempName));
+	}
 	if (!CloneBP) return nullptr;
 
 	UEdGraph* Graph = nullptr;
@@ -191,7 +204,7 @@ UAnimBlueprint* BuildTransientPostProcessClone(UAnimBlueprint* SourceAnimBP)
 	if (!bRewired) return nullptr;
 
 	FKismetEditorUtilities::CompileBlueprint(CloneBP, EBlueprintCompileOptions::SkipGarbageCollection);
-	return CloneBP->GeneratedClass ? CloneBP : nullptr;
+	return CloneBP->Status != BS_Error && CloneBP->GeneratedClass ? CloneBP : nullptr;
 }
 
 bool ConfigureAndCollectUCSNodes(
@@ -318,7 +331,7 @@ UAnimSequence* CreateOutputAnimSequence(UAnimSequence* SourceSequence, const FUC
 	{
 		DestFolder = FPackageName::GetLongPackagePath(SourceSequence->GetOutermost()->GetName());
 	}
-	else if (!DestFolder.StartsWith(TEXT("/Game")))
+	else if (DestFolder != TEXT("/Game") && !DestFolder.StartsWith(TEXT("/Game/")))
 	{
 		DestFolder = TEXT("/Game/") + DestFolder.TrimChar(TEXT('/'));
 	}
@@ -331,10 +344,12 @@ UAnimSequence* CreateOutputAnimSequence(UAnimSequence* SourceSequence, const FUC
 	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
 	AssetTools.CreateUniqueAssetName(BasePath, TEXT(""), UniquePkgPath, UniqueAssetName);
 
+	if (!FPackageName::IsValidLongPackageName(UniquePkgPath)) return nullptr;
 	UPackage* Pkg = CreatePackage(*UniquePkgPath);
+	if (!Pkg) return nullptr;
 	UAnimSequence* NewSeq = DuplicateObject<UAnimSequence>(SourceSequence, Pkg, *UniqueAssetName);
+	if (!NewSeq) return nullptr;
 	NewSeq->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
-	FAssetRegistryModule::AssetCreated(NewSeq);
 	return NewSeq;
 }
 } // namespace
@@ -357,6 +372,11 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 	}
 
 	USkeletalMesh* Mesh = Settings.PreviewMesh.LoadSynchronous();
+	if (!Mesh && !Settings.PreviewMesh.IsNull())
+	{
+		Result.Message = TEXT("指定的预览网格加载失败。");
+		return Result;
+	}
 	if (!Mesh)
 	{
 		Mesh = SourceSequence->GetPreviewMesh();
@@ -371,7 +391,20 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		return Result;
 	}
 
+	if (!Skeleton->IsCompatibleMesh(Mesh) || !SourceModel->GetFrameRate().IsValid() ||
+		SourceModel->GetFrameRate().Numerator <= 0 || !FMath::IsFinite(SourceModel->GetPlayLength()) ||
+		Settings.BakeFrameRate < 0 || Settings.BakeFrameRate > 240 || !FMath::IsFinite(Settings.PreRollSeconds) ||
+		Settings.PreRollSeconds < 0.f || Settings.PreRollSeconds > 5.f)
+	{
+		Result.Message = TEXT("动画与预览网格骨架不兼容，或采样、预热参数无效。");
+		return Result;
+	}
 	UAnimBlueprint* AnimBP = Settings.PhysicsAnimBlueprint.LoadSynchronous();
+	if (!Settings.PhysicsAnimBlueprint.IsNull() && (!AnimBP || !AnimBP->GeneratedClass))
+	{
+		Result.Message = TEXT("指定的物理动画蓝图加载失败或未编译。");
+		return Result;
+	}
 	UClass* AnimBPClass = AnimBP ? AnimBP->GeneratedClass.Get() : nullptr;
 	if (!AnimBPClass && Mesh->GetPostProcessAnimBlueprint())
 	{
@@ -436,6 +469,15 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		}
 	}
 
+	// Never fall back to baking the graph's preview clip when injection failed.
+	if (!AnimBP || (AnimBP->TargetSkeleton && !AnimBP->TargetSkeleton->IsCompatibleMesh(Mesh)) ||
+		(bUsePostProcess ? !HasConnectedLinkedInputPose(bUsedAutoRewire ? TransientCloneBP : AnimBP) :
+			!HasConnectedSlot(AnimBP, Settings.SlotName)))
+	{
+		Result.Message = TEXT("无法验证物理蓝图骨架或动画输入，请检查 Input Pose 或指定的 Slot 是否连接。");
+		return Result;
+	}
+
 	// Build isolated offline preview world & skeletal mesh component
 	FPreviewScene PreviewScene(FPreviewScene::ConstructionValues()
 		.AllowAudioPlayback(false)
@@ -486,7 +528,7 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		}
 	}
 
-	if (!PhysicsInst)
+	if (!PhysicsInst || (!bUsePostProcess && !DynMontage))
 	{
 		Result.Message = TEXT("无法初始化预览动画蓝图实例，请检查该动画蓝图是否已正确编译且骨架兼容。");
 		PreviewScene.RemoveComponent(Comp);
@@ -560,16 +602,20 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 				for (int32 S = 1; S <= Substeps; ++S)
 				{
 					const double PrevT = T0 + double(S - 1) * double(SubDt);
-					const double CurrT = T0 + double(S) * double(SubDt);
+					const double CurrT = (S == Substeps) ? (double(F + 1) * FrameDt) : (T0 + double(S) * double(SubDt));
 					StepSimulation(PrevT, CurrT, SubDt);
 				}
 			}
 		}
-		// Ensure exact t=0 pose before frame 0 capture
-		if (Loops == 0)
-		{
-			StepSimulation(0.0, 0.0, SubDt);
-		}
+		// Re-evaluate the start pose without advancing the warmed simulation,
+		// virtual translation or extracted root motion. Key 0 need not match the last key.
+		StepSimulation(0.0, 0.0, 0.f);
+	}
+	else if (Settings.PreRollSeconds <= 0.f)
+	{
+		// The cache prime precedes ConfigureAndCollectUCSNodes' dynamics reset.
+		// Seed the reset nodes at key 0, without adding an unrequested substep.
+		StepSimulation(0.0, 0.0, 0.f);
 	}
 	else
 	{
@@ -593,10 +639,13 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 	for (const FName& BoneName : AffectedBoneSet)
 	{
 		const int32 MeshIdx = RefSkel.FindBoneIndex(BoneName);
-		if (MeshIdx != INDEX_NONE)
+		if (MeshIdx == INDEX_NONE || Skeleton->GetReferenceSkeleton().FindRawBoneIndex(BoneName) == INDEX_NONE)
 		{
-			TrackedBones.Add({ BoneName, MeshIdx, RefSkel.GetParentIndex(MeshIdx) });
+			PreviewScene.RemoveComponent(Comp);
+			Result.Message = TEXT("受控骨骼无法写入目标骨架：") + BoneName.ToString();
+			return Result;
 		}
+		TrackedBones.Add({ BoneName, MeshIdx, RefSkel.GetParentIndex(MeshIdx) });
 	}
 
 	TArray<FBakedBoneTrack> BakedTracks;
@@ -608,6 +657,7 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		T.Scale.Reserve(NumKeys);
 	}
 
+	bool bValidPose = true;
 	auto CaptureCurrentFrame = [&]()
 	{
 		const TArray<FTransform>& CS = Comp->GetComponentSpaceTransforms();
@@ -625,6 +675,12 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 				{
 					LocalTM = CS[TB.MeshIdx];
 				}
+			}
+			if (!CS.IsValidIndex(TB.MeshIdx) || (TB.ParentIdx != INDEX_NONE && !CS.IsValidIndex(TB.ParentIdx)) ||
+				LocalTM.ContainsNaN() || !LocalTM.IsRotationNormalized())
+			{
+				bValidPose = false;
+				return;
 			}
 			LocalTM.NormalizeRotation();
 			FQuat Q = LocalTM.GetRotation();
@@ -652,6 +708,13 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		CaptureCurrentFrame();
 	}
 
+	if (!bValidPose || TrackedBones.IsEmpty())
+	{
+		PreviewScene.RemoveComponent(Comp);
+		Result.Message = TEXT("烘焙姿态缺少受控骨骼或包含无效变换，未写入动画。");
+		return Result;
+	}
+
 	// Phase 3: Optional seamless loop seam blending
 	if (Settings.bLoopingAnimation && Settings.LoopSeamBlendFrames > 0)
 	{
@@ -674,7 +737,11 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		{
 			if (AffectedBoneSet.Contains(Name)) continue;
 			const int32 SkelBoneIdx = Skeleton->GetReferenceSkeleton().FindBoneIndex(Name);
-			if (SkelBoneIdx == INDEX_NONE) continue;
+			if (SkelBoneIdx == INDEX_NONE)
+			{
+				Result.Message = TEXT("重采样时找不到原始轨道的骨骼，未写入动画：") + Name.ToString();
+				return Result;
+			}
 
 			FBakedBoneTrack BodyTrack;
 			BodyTrack.Pos.Reserve(NumKeys);
@@ -685,6 +752,11 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 				const double T = FMath::Clamp(double(K) * FrameDt, 0.0, PlayLength);
 				FTransform TM;
 				SourceSequence->GetBoneTransform(TM, FSkeletonPoseBoneIndex(SkelBoneIdx), T, true);
+				if (TM.ContainsNaN())
+				{
+					Result.Message = TEXT("原动画轨道包含无效变换，未写入动画：") + Name.ToString();
+					return Result;
+				}
 				TM.NormalizeRotation();
 				FQuat Q = TM.GetRotation();
 				if (!BodyTrack.Rot.IsEmpty() && (BodyTrack.Rot.Last() | Q) < 0.0)
@@ -707,48 +779,127 @@ FUCSBoneBakeResult UUCSBoneBakeLibrary::BakeAnimSequenceWithUCS(UAnimSequence* S
 		return Result;
 	}
 
+	const bool bOverwrite = OutSeq == SourceSequence;
+	const bool bReplaceTracks = bResampleRate || Settings.OutputMode == EUCSBoneBakeOutputMode::PhysicsBonesOnly;
+	const bool bWasDirty = OutSeq->GetOutermost()->IsDirty();
+	// Snapshot the model before a destructive edit, including tracks unaffected by physics.
+	TStrongObjectPtr<UAnimSequence> Backup;
+	if (bOverwrite)
+	{
+		Backup.Reset(DuplicateObject<UAnimSequence>(SourceSequence, GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("UCSBakeBackup"))));
+		if (!Backup.IsValid() || !Backup->GetDataModel())
+		{
+			Result.Message = TEXT("无法备份源动画，未写入。");
+			return Result;
+		}
+		Backup->ClearFlags(RF_Public | RF_Standalone);
+		Backup->SetFlags(RF_Transient);
+	}
 	IAnimationDataController& Controller = OutSeq->GetController();
-	Controller.OpenBracket(FText::FromString(TEXT("UCS 骨骼布料烘焙")), false);
-
-	if (Settings.OutputMode == EUCSBoneBakeOutputMode::PhysicsBonesOnly)
+	Controller.OpenBracket(FText::FromString(TEXT("UCS 骨骼布料烘焙")), bOverwrite);
+	if (bReplaceTracks)
 	{
-		Controller.RemoveAllBoneTracks(false);
-		Controller.SetFrameRate(TargetRate, false);
-		Controller.SetNumberOfFrames(FFrameNumber(NumFrames), false);
+		Controller.RemoveAllBoneTracks(bOverwrite);
+		Controller.SetFrameRate(TargetRate, bOverwrite);
+		Controller.SetNumberOfFrames(FFrameNumber(NumFrames), bOverwrite);
 	}
-	else if (bResampleRate)
-	{
-		Controller.RemoveAllBoneTracks(false);
-		Controller.SetFrameRate(TargetRate, false);
-		Controller.SetNumberOfFrames(FFrameNumber(NumFrames), false);
-		for (const auto& Pair : PreservedBodyTracks)
-		{
-			Controller.AddBoneCurve(Pair.Key, false);
-			Controller.SetBoneTrackKeys(Pair.Key, Pair.Value.Pos, Pair.Value.Rot, Pair.Value.Scale, false);
-		}
-	}
-
 	const IAnimationDataModel* OutModel = OutSeq->GetDataModel();
-	for (int32 B = 0; B < TrackedBones.Num(); ++B)
+	bool bWritten = OutModel && OutModel->GetFrameRate() == TargetRate &&
+		OutModel->GetNumberOfFrames() == NumFrames && (!bReplaceTracks || OutModel->GetNumBoneTracks() == 0);
+	auto WriteTrack = [&](FName Name, const FBakedBoneTrack& Track)
 	{
-		const FName BoneName = TrackedBones[B].Name;
-		if (!OutModel || !OutModel->IsValidBoneTrackName(BoneName))
+		if (bWritten)
+			bWritten = Track.Pos.Num() == NumKeys && Track.Rot.Num() == NumKeys && Track.Scale.Num() == NumKeys &&
+				(OutModel->IsValidBoneTrackName(Name) || Controller.AddBoneCurve(Name, bOverwrite)) &&
+				Controller.SetBoneTrackKeys(Name, Track.Pos, Track.Rot, Track.Scale, bOverwrite);
+	};
+	for (const auto& Pair : PreservedBodyTracks) WriteTrack(Pair.Key, Pair.Value);
+	for (int32 B = 0; B < TrackedBones.Num(); ++B) WriteTrack(TrackedBones[B].Name, BakedTracks[B]);
+	if (bWritten && bReplaceTracks)
+		bWritten = OutModel->GetNumBoneTracks() == PreservedBodyTracks.Num() + TrackedBones.Num();
+	if (bWritten && bResampleRate) Controller.NotifyPopulated();
+	Controller.CloseBracket(bOverwrite);
+	auto RestoreSource = [&]()
+	{
+		// PopulateWithExistingModel only accepts legacy models in the Sequencer controller.
+		// Rebuild the original tracks through the same public interface used to write them.
+		const IAnimationDataModel* Original = Backup->GetDataModel();
+		TArray<FName> Names;
+		Original->GetBoneTrackNames(Names);
+		Controller.OpenBracket(FText::FromString(TEXT("恢复原动画轨道")), false);
+		Controller.RemoveAllBoneTracks(false);
+		Controller.SetFrameRate(Original->GetFrameRate(), false);
+		Controller.SetNumberOfFrames(FFrameNumber(Original->GetNumberOfFrames()), false);
+		bool bOk = true;
+		for (FName Name : Names)
 		{
-			Controller.AddBoneCurve(BoneName, false);
+			TArray<FTransform> Keys;
+			Original->GetBoneTrackTransforms(Name, Keys);
+			FBakedBoneTrack Track;
+			for (const auto& Key : Keys)
+			{
+				Track.Pos.Add(Key.GetTranslation());
+				Track.Rot.Add(Key.GetRotation());
+				Track.Scale.Add(Key.GetScale3D());
+			}
+			bOk &= Controller.AddBoneCurve(Name, false) &&
+				Controller.SetBoneTrackKeys(Name, Track.Pos, Track.Rot, Track.Scale, false);
 		}
-		Controller.SetBoneTrackKeys(BoneName, BakedTracks[B].Pos, BakedTracks[B].Rot, BakedTracks[B].Scale, false);
+		Controller.NotifyPopulated();
+		Controller.CloseBracket(false);
+		OutSeq->WaitOnExistingCompression();
+		const IAnimationDataModel* Restored = OutSeq->GetDataModel();
+		bOk &= Restored && Restored->GetFrameRate() == Original->GetFrameRate() &&
+			Restored->GetNumberOfFrames() == Original->GetNumberOfFrames() &&
+			Restored->GetNumBoneTracks() == Names.Num();
+		if (bOk) OutSeq->GetOutermost()->SetDirtyFlag(bWasDirty);
+		return bOk;
+	};
+	if (!bWritten)
+	{
+		if (bOverwrite)
+		{
+			if (!RestoreSource())
+			{
+				Result.Message = TEXT("写入及恢复均失败，请勿保存当前动画，重新加载原文件。");
+				return Result;
+			}
+		}
+		else
+		{
+			OutSeq->ClearFlags(RF_Public | RF_Standalone);
+			OutSeq->GetOutermost()->SetDirtyFlag(bWasDirty);
+			OutSeq->MarkAsGarbage();
+		}
+		Result.Message = TEXT("动画轨道写入或校验失败，已中止烘焙。");
+		return Result;
 	}
-
-	Controller.CloseBracket(false);
+	OutSeq->WaitOnExistingCompression();
+	if (!bOverwrite) FAssetRegistryModule::AssetCreated(OutSeq);
 	OutSeq->MarkPackageDirty();
 
 	if (Settings.bSaveAssetsAfterBake)
 	{
 		UPackage* Pkg = OutSeq->GetOutermost();
-		const FString PkgFile = FPackageName::LongPackageNameToFilename(Pkg->GetName(), FPackageName::GetAssetPackageExtension());
+		FString PkgFile;
 		FSavePackageArgs SaveArgs;
 		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-		UPackage::SavePackage(Pkg, OutSeq, *PkgFile, SaveArgs);
+		if (!FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), PkgFile, FPackageName::GetAssetPackageExtension()) ||
+			!UPackage::SavePackage(Pkg, OutSeq, *PkgFile, SaveArgs))
+		{
+			if (bOverwrite)
+			{
+				if (!RestoreSource())
+				{
+					Result.Message = TEXT("保存及恢复均失败，请勿继续保存，重新加载原文件。");
+					return Result;
+				}
+			}
+			else Result.OutputSequence = OutSeq;
+			Result.Message = TEXT("动画保存失败，请检查写入权限和输出路径：") + Pkg->GetName();
+			return Result;
+		}
 	}
 
 	Result.bSuccess = true;

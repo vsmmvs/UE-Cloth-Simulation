@@ -288,11 +288,19 @@ void FAnimNode_UCSBones::InitializeBoneReferences(const FBoneContainer& Bones)
         TArray<int32> Level;
         for (int32 Bone : RootOrder)
             if (Lookup[Bone] != INDEX_NONE) Level.Add(Lookup[Bone]);
+        const bool bAuto = Connection == EUCSChainConnection::AutomaticProximity;
+        TArray<TArray<int32>> WidthNeighbors;
+        TArray<int32> Strip;
+        if (bAuto)
+        {
+            WidthNeighbors.SetNum(Particles.Num());
+            Strip.Init(INDEX_NONE, Particles.Num());
+        }
         auto Position = [&](int32 I) { return RestPose[Particles[I].Bone.GetInt()].GetLocation(); };
         while (!Level.IsEmpty())
         {
             // Breadth-first order preserves authored roots and sibling order under a shared skirt root.
-            const bool bAuto = Connection == EUCSChainConnection::AutomaticProximity;
+            const int32 FirstLink = Links.Num();
             TArray<double> Nearest;
             if (bAuto)
             {
@@ -320,6 +328,46 @@ void FAnimNode_UCSBones::InitializeBoneReferences(const FBoneContainer& Bones)
                     if (Ends && Connection!=EUCSChainConnection::SequentialLoop && !AutoCloses) continue;
                     if (bLink && D > UE_SMALL_NUMBER) Links.Add({Level[A], Level[B], float(D)});
                 }
+            if (bAuto)
+            {
+                // Confirm strips using only parent widths that still pass proximity here.
+                // A short chain near much longer chains can otherwise add overlapping
+                // fans of quads. Leave branches and disconnected components alone.
+                TArray<int32> CandidateDegree;
+                CandidateDegree.Init(0,Particles.Num());
+                for (int32 I : Level) Strip[I] = I;
+                auto IsSimple = [&](int32 Parent)
+                {
+                    return Parent != INDEX_NONE && Children[Parent].Num() == 1 &&
+                        WidthNeighbors[Parent].Num() <= 2;
+                };
+                for (int32 K = FirstLink; K < Links.Num(); ++K)
+                {
+                    const FCrossLink& Link = Links[K];
+                    ++CandidateDegree[Link.A]; ++CandidateDegree[Link.B];
+                    const int32 A = Particles[Link.A].HierarchyParent;
+                    const int32 B = Particles[Link.B].HierarchyParent;
+                    if (!IsSimple(A) || !IsSimple(B) || !WidthNeighbors[A].Contains(B)) continue;
+                    const int32 FromStrip = Strip[Link.B], ToStrip = Strip[Link.A];
+                    if (FromStrip != ToStrip)
+                        for (int32 I : Level)
+                            if (Strip[I] == FromStrip) Strip[I] = ToStrip;
+                }
+                int32 Write = FirstLink;
+                for (int32 K = FirstLink; K < Links.Num(); ++K)
+                {
+                    const FCrossLink Link = Links[K];
+                    const int32 A = Particles[Link.A].HierarchyParent;
+                    const int32 B = Particles[Link.B].HierarchyParent;
+                    if (A != INDEX_NONE && Strip[Link.A] == Strip[Link.B] &&
+                        (CandidateDegree[Link.A]>2 || CandidateDegree[Link.B]>2) &&
+                        !WidthNeighbors[A].Contains(B)) continue;
+                    WidthNeighbors[Link.A].Add(Link.B);
+                    WidthNeighbors[Link.B].Add(Link.A);
+                    Links[Write++] = Link;
+                }
+                Links.SetNum(Write, EAllowShrinking::No);
+            }
             TArray<int32> Next;
             for (int32 I : Level) Next.Append(Children[I]);
             Level = MoveTemp(Next);
@@ -483,7 +531,16 @@ void FAnimNode_UCSBones::CacheBones_AnyThread(const FAnimationCacheBonesContext&
         Config.ClothMass=Member->MutualCollision.ClothMass;
     }
     for (FIntPoint Pair : CompiledMutual->Pairs)
+    {
+        if (!Solver->Groups.IsValidIndex(Pair.X) || !Solver->Groups.IsValidIndex(Pair.Y) || Pair.X==Pair.Y)
+        {
+#if WITH_EDITOR
+            AddValidationVisualWarning(FText::FromString(TEXT("UCS 互碰撞分组已失效，请重新编译动画蓝图。")));
+#endif
+            return;
+        }
         Solver->CollisionPairs.Add({Solver->Groups[Pair.X].Name,Solver->Groups[Pair.Y].Name});
+    }
     Solver->InitializeBoneReferences(Context.AnimInstanceProxy->GetRequiredBones());
 #if WITH_EDITOR
     if (!Solver->LastError.IsEmpty()) AddValidationVisualWarning(FText::FromString(Solver->LastError));
@@ -539,7 +596,10 @@ void FAnimNode_UCSBones::EvaluateComponentPose_AnyThread(FComponentSpacePoseCont
     if (bPausedByZeroWeight)
     {
         bPausedByZeroWeight = false;
+        // Discard paused history, but keep the delta already received on this update.
+        const float ResumeDelta = MutualRuntime->Pending;
         MutualRuntime->ResetDynamics(ETeleportType::ResetPhysics);
+        MutualRuntime->Pending = ResumeDelta;
     }
     if (MutualRuntime->IsValidToEvaluate(nullptr, Output.Pose.GetPose().GetBoneContainer()))
     {
@@ -688,7 +748,7 @@ void FAnimNode_UCSBones::ReconcileMutualSpring(FSimulationFrame& Frame,bool bDis
 
 void FAnimNode_UCSBones::ProjectRemainingContacts(TArrayView<const FUCSContactShape> Shapes, double Scale,
     const FVector& PlaneNormal, TFunctionRef<const FVector&(int32)> Position,
-    TFunctionRef<void(int32, const FVector&)> ApplyCorrection, bool bConverge) const
+    TFunctionRef<void(int32, const FVector&)> ApplyCorrection, TArray<FProjectionRegion>* Regions) const
 {
     if (Shapes.IsEmpty()) return;
     const auto* RadiusCurve = RadiusByDepth.GetRichCurveConst();
@@ -697,66 +757,120 @@ void FAnimNode_UCSBones::ProjectRemainingContacts(TArrayView<const FUCSContactSh
     for (const FParticle& Particle : Particles)
         Radii.Add(Scale * ParticleRadius * FMath::Max(0.f, RadiusCurve->Eval(Particle.Depth, 1.f)));
 
+    // Most legs and auxiliary capsules are far from each individual
+    // segment. Re-test against the current endpoints after every push.
+    auto Outside=[](const FUCSContactShape& Shape,const FVector& A,const FVector& B,double R)
+    {
+        if (Shape.Type==EUCSColliderType::Plane) return false;
+        const double Pad=R+FMath::Max(Shape.Radius,Shape.EndRadius);
+        const FVector& End=Shape.Type==EUCSColliderType::Sphere?Shape.A:Shape.B;
+        for (int32 K=0; K<3; ++K)
+            if (FMath::Max(A[K],B[K])+Pad<FMath::Min(Shape.A[K],End[K]) ||
+                FMath::Min(A[K],B[K])-Pad>FMath::Max(Shape.A[K],End[K])) return true;
+        return false;
+    };
+    // Only the mutual solver reuses a fixed set of shapes across trials.
+    // Each region encloses a point or both endpoints. Larger sets use the
+    // original ordered scan. The extra margin affects cache lifetime only.
+    const bool bCache=Regions && Shapes.Num()>=4 && Shapes.Num()<=64;
+    if (bCache && Regions->IsEmpty())
+        Regions->SetNum(Particles.Num()+(bEdgeContacts?Particles.Num()+Links.Num():0));
+    double Largest=0.;
+    bool bFinalPoints=false;
     auto Correct = [&](int32 Index, const FVector& Delta)
     {
         const FVector AllowedDelta = FVector::VectorPlaneProject(Delta, PlaneNormal);
-        if (!AllowedDelta.IsNearlyZero(UE_SMALL_NUMBER)) ApplyCorrection(Index, AllowedDelta);
+        if (AllowedDelta.IsNearlyZero(UE_SMALL_NUMBER)) return false;
+        if (Regions && !bFinalPoints) Largest=FMath::Max(Largest,AllowedDelta.Length());
+        ApplyCorrection(Index, AllowedDelta);
+        return true;
     };
-    if (bConverge)
+    auto Visit=[&](int32 Slot,const FVector& A,const FVector& B,double Radius,const auto& Test)
     {
-        // Edge projection can put an endpoint back inside an earlier body shape.
-        // Reconcile those constraints, then give particle clearance the final pass.
-        for (int32 Pass=0; Pass<12; ++Pass)
+        int32 Next=0;
+        if (bCache)
         {
-            double Largest=0.;
-            ProjectRemainingContacts(Shapes,Scale,PlaneNormal,Position,[&](int32 Index,const FVector& Delta)
+            auto& Region=(*Regions)[Slot];
+            if (!Region.Bounds.IsValid || !Region.Bounds.IsInsideOrOn(A) || !Region.Bounds.IsInsideOrOn(B))
             {
-                Largest=FMath::Max(Largest,Delta.Length());
-                ApplyCorrection(Index,Delta);
-            });
-            if (Largest<=.0001*Scale) break;
-        }
-        for (int32 Pass=0; Pass<12; ++Pass)
-        {
-            double Largest=0.;
-            for (int32 Index=0; Index<Particles.Num(); ++Index)
+                Region.Bounds=FBox(A.ComponentMin(B),A.ComponentMax(B)).ExpandBy(.5*Scale);
+                Region.Mask=0;
+                for (int32 K=0; K<Shapes.Num(); ++K)
+                    if (!Outside(Shapes[K],Region.Bounds.Min,Region.Bounds.Max,Radius))
+                        Region.Mask|=uint64(1)<<K;
+            }
+            uint64 Mask=Region.Mask;
+            while (Mask)
             {
-                if (Particles[Index].Parent==INDEX_NONE) continue;
-                for (const auto& Shape : Shapes)
+                const int32 K=FMath::CountTrailingZeros64(Mask);
+                Mask&=Mask-1;
+                if (Outside(Shapes[K],A,B,Radius) || !Test(Shapes[K])) continue;
+                // A push can leave the region. Include every later collider
+                // immediately, even ones absent from the original mask.
+                if (!Region.Bounds.IsInsideOrOn(A) || !Region.Bounds.IsInsideOrOn(B))
                 {
-                    const FVector Delta=PushOutside(Shape,Position(Index),Radii[Index])-Position(Index);
-                    Largest=FMath::Max(Largest,Delta.Length());
-                    Correct(Index,Delta);
+                    Next=K+1;
+                    break;
                 }
             }
-            if (Largest<=.0001*Scale) break;
+            if (!Next) return;
         }
-        return;
-    }
-    for (int32 Index = 0; Index < Particles.Num(); ++Index)
+        for (int32 K=Next; K<Shapes.Num(); ++K)
+            if (!Outside(Shapes[K],A,B,Radius)) Test(Shapes[K]);
+    };
+    auto ProjectPoints=[&]()
     {
-        if (Particles[Index].Parent == INDEX_NONE) continue;
-        for (const FUCSContactShape& Shape : Shapes)
-            Correct(Index, PushOutside(Shape, Position(Index), Radii[Index]) - Position(Index));
-    }
-    if (!bEdgeContacts) return;
-
-    auto CorrectEdge = [&](int32 A, int32 B)
-    {
-        const bool bMoveA = Particles[A].Parent != INDEX_NONE;
-        const bool bMoveB = Particles[B].Parent != INDEX_NONE;
-        if (!bMoveA && !bMoveB) return;
-        for (const FUCSContactShape& Shape : Shapes)
+        for (int32 Index=0; Index<Particles.Num(); ++Index)
         {
-            FEdgePush Push;
-            if (EdgeSeparation(Shape, Shape, Position(A), Position(B), Radii[A], Radii[B], Push, bMoveA, bMoveB) >= 0.) continue;
-            if (bMoveA) Correct(A, Push.First);
-            if (bMoveB) Correct(B, Push.Second);
+            if (Particles[Index].Parent==INDEX_NONE) continue;
+            const FVector& X=Position(Index);
+            Visit(Index,X,X,Radii[Index],[&](const FUCSContactShape& Shape)
+            {
+                const FVector Delta=PushOutside(Shape,X,Radii[Index])-X;
+                if (bFinalPoints) Largest=FMath::Max(Largest,Delta.Length());
+                return Correct(Index,Delta);
+            });
         }
     };
-    for (int32 Index = 0; Index < Particles.Num(); ++Index)
-        if (Particles[Index].Parent != INDEX_NONE) CorrectEdge(Particles[Index].Parent, Index);
-    for (const FCrossLink& Link : Links) CorrectEdge(Link.A, Link.B);
+    auto CorrectEdge=[&](int32 Slot,int32 A,int32 B)
+    {
+        const bool bMoveA=Particles[A].Parent!=INDEX_NONE;
+        const bool bMoveB=Particles[B].Parent!=INDEX_NONE;
+        if (!bMoveA && !bMoveB) return;
+        const FVector& PA=Position(A);
+        const FVector& PB=Position(B);
+        Visit(Slot,PA,PB,FMath::Max(Radii[A],Radii[B]),[&](const FUCSContactShape& Shape)
+        {
+            FEdgePush Push;
+            if (EdgeSeparation(Shape,Shape,PA,PB,Radii[A],Radii[B],Push,bMoveA,bMoveB)>=0.) return false;
+            const bool bFirst=bMoveA && Correct(A,Push.First);
+            const bool bSecond=bMoveB && Correct(B,Push.Second);
+            return bFirst || bSecond;
+        });
+    };
+    for (int32 Pass=0; Pass<(Regions?12:1); ++Pass)
+    {
+        Largest=0.;
+        ProjectPoints();
+        if (bEdgeContacts)
+        {
+            for (int32 Index=0; Index<Particles.Num(); ++Index)
+                if (Particles[Index].Parent!=INDEX_NONE)
+                    CorrectEdge(Particles.Num()+Index,Particles[Index].Parent,Index);
+            for (int32 Index=0; Index<Links.Num(); ++Index)
+                CorrectEdge(2*Particles.Num()+Index,Links[Index].A,Links[Index].B);
+        }
+        if (!Regions || Largest==0.) return;
+        if (Largest<=.0001*Scale) break;
+    }
+    // An edge can push its endpoint back inside a shape tested earlier.
+    for (int32 Pass=0; Pass<12; ++Pass)
+    {
+        Largest=0.;
+        bFinalPoints=true;
+        ProjectPoints();
+        if (Largest<=.0001*Scale) break;
+    }
 }
 
 void FAnimNode_UCSBones::EvaluateSkeletalControl_AnyThread(FComponentSpacePoseContext& Output, TArray<FBoneTransform>& Out)
@@ -771,7 +885,9 @@ void FAnimNode_UCSBones::EvaluateSkeletalControl_AnyThread(FComponentSpacePoseCo
     if (bPausedByZeroWeight)
     {
         bPausedByZeroWeight = false;
+        const float ResumeDelta = Pending;
         ResetStandaloneDynamics();
+        Pending = ResumeDelta;
     }
     if (IsHybridBridgeActive())
     {
@@ -1046,7 +1162,7 @@ void FAnimNode_UCSBones::AdvanceSimulationStep(FSimulationFrame& Frame)
     StepTime+=Step;
     SimTime += Step;
     const double VelocityWeight=StabilizationSeconds>0 ? FMath::Min(1.,SimTime/StabilizationSeconds) : 1.;
-    const double Fraction=FrameTime>PreviousUpdate?FMath::Clamp((StepTime-PreviousUpdate)/(FrameTime-PreviousUpdate),0.f,1.f):1.f;
+    const double Fraction=FrameTime>PreviousUpdate?FMath::Clamp((StepTime-PreviousUpdate)/(FrameTime-PreviousUpdate),0.,1.):1.;
     for (int32 Index = 0; Index < Particles.Num(); ++Index)
     {
         const FParticle& Root = Particles[Index];
@@ -1301,7 +1417,7 @@ void FAnimNode_UCSBones::BuildSimulationDisplay(FSimulationFrame& Frame)
         FVector Render = Goal;
         if (!bPinned)
         {
-            const float Interval=StepTime+Step-PrevFrame;
+            const double Interval=StepTime+Step-PrevFrame;
             const double T=Interval>UE_KINDA_SMALL_NUMBER?FMath::Clamp(double(FrameTime-PrevFrame)/double(Interval),0.,1.):1.;
             Render=FMath::Lerp(P.LastDisplay,P.Position+(P.Position-P.StepStart),T);
             const FVector RootPos=Poses[P.Root].GetLocation();
@@ -1323,6 +1439,8 @@ void FAnimNode_UCSBones::BuildSimulationDisplay(FSimulationFrame& Frame)
             if (P.Root == I) P.LastTargetRotation = Poses[I].GetRotation();
         }
     }
+    // Continue simulating when requested, but never deform the input at zero output weight.
+    if (DisplayWeight <= 0.) return;
     LimitCrossChainDistance(Scale, [&](int32 I) -> FVector& { return Display[I]; });
     if (!bSpring && DisplayWeight > 0.)
     {
@@ -1353,7 +1471,7 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
             ChildSim[P.Parent] += (Display[I]-Display[P.Parent]);
         }
     }
-    struct FSurfaceFrame { FVector Normal=FVector::ZeroVector, Tangent=FVector::ZeroVector; };
+    struct FSurfaceFrame { FVector Normal=FVector::ZeroVector, Tangent=FVector::ZeroVector; double Area=0.; };
     TArray<FSurfaceFrame,TInlineAllocator<64>> BindFrames,SimFrames;
     if(Faces.Num())
     {
@@ -1365,18 +1483,28 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
             auto SurfaceFrame=[&](FVector A,FVector B,FVector C)
             {
                 FSurfaceFrame Basis;
-                Basis.Normal=FVector::CrossProduct(B-A,C-A).GetSafeNormal();
+                const FVector Cross=FVector::CrossProduct(B-A,C-A);
+                Basis.Area=Cross.Size();
+                Basis.Normal=Cross.GetSafeNormal();
                 Basis.Tangent=((B-A)*UV2.Y-(C-A)*UV1.Y).GetSafeNormal()*(Area<0?-1.:1.);
                 return Basis;
             };
             const auto Rest=SurfaceFrame(Poses[F.X].GetLocation(),Poses[F.Y].GetLocation(),Poses[F.Z].GetLocation());
             const auto Now=SurfaceFrame(Display[F.X],Display[F.Y],Display[F.Z]);
+            // A narrow triangle can collapse and flip its unit normal between
+            // samples while the joints move smoothly. Reduce its influence on
+            // both frames together; never constrain the motion of the bones.
+            const double Confidence=Connection==EUCSChainConnection::AutomaticProximity ?
+                FMath::SmoothStep(0.,1.,Now.Area/FMath::Max(Rest.Area,UE_SMALL_NUMBER)) : 1.;
             for(int32 I:{F.X,F.Y,F.Z})
             {
                 const double SignN=(BindFrames[I].Normal.Dot(Rest.Normal)<0)?-1.:1.;
                 const double SignT=(BindFrames[I].Tangent.Dot(Rest.Tangent)<0)?-1.:1.;
-                BindFrames[I].Normal+=SignN*Rest.Normal; SimFrames[I].Normal+=SignN*Now.Normal;
-                BindFrames[I].Tangent+=SignT*Rest.Tangent; SimFrames[I].Tangent+=SignT*Now.Tangent;
+                BindFrames[I].Normal+=Confidence*SignN*Rest.Normal;
+                SimFrames[I].Normal+=Confidence*SignN*Now.Normal;
+                BindFrames[I].Tangent+=Confidence*SignT*Rest.Tangent;
+                SimFrames[I].Tangent+=Confidence*SignT*Now.Tangent;
+                SimFrames[I].Area+=Confidence;
             }
         }
     }
@@ -1402,7 +1530,9 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
         {
             const FQuat RefFrame=FRotationMatrix::MakeFromZX(BindFrames[I].Normal,BindFrames[I].Tangent).ToQuat();
             const FQuat NewFrame=FRotationMatrix::MakeFromZX(SimFrames[I].Normal,SimFrames[I].Tangent).ToQuat();
-            Delta=NewFrame*RefFrame.Inverse();
+            const FQuat SurfaceDelta=NewFrame*RefFrame.Inverse();
+            Delta=SimFrames[I].Area>=1. ? SurfaceDelta :
+                FQuat::Slerp(Delta,SurfaceDelta,SimFrames[I].Area);
         }
         FTransform Solved = Poses[I];
         Solved.SetLocation(Display[I]); Solved.SetRotation((Delta*Solved.GetRotation()).GetNormalized());

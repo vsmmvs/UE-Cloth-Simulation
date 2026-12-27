@@ -56,10 +56,15 @@ protected:
     {
         float Yaw = 0.f;
         FVector3f Translation = FVector3f::ZeroVector;
+        float StartYaw = 0.f, SampleYaw = 0.f;
+        FVector3f StartTranslation = FVector3f::ZeroVector, SampleTranslation = FVector3f::ZeroVector;
         TArray<FTransform3f> StartColliders, InterpolatedColliders;
         TArray<FVector3f> InterpolatedTargets;
     };
     void BeginGarmentSamples(FGarmentSampleFrame& Frame);
+    TConstArrayView<FVector3f> SampleGarmentInputs(FGarmentSampleFrame& Frame, int32 Sample, int32 Count,
+        TConstArrayView<FTransform3f>& ColliderPoses);
+    void StepGarmentSample(FGarmentSampleFrame& Frame, int32 Sample, int32 Count, TConstArrayView<FTransform3f> ColliderPoses);
     UCSMesh::FSurfaceSimulation::FStepFrame BeginGarmentSample(FGarmentSampleFrame& Frame, int32 Sample, int32 Count,
         TConstArrayView<FTransform3f> ColliderPoses);
     void FinishGarmentSample(const UCSMesh::FSurfaceSimulation::FStepFrame& StepFrame, const FGarmentSampleFrame& Frame);

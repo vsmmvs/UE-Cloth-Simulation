@@ -4,8 +4,10 @@
 #include "UCSContactGeometry.h"
 #include "UCSPrimitiveSort.h"
 #include "Async/ParallelFor.h"
+#include "Containers/Set.h"
 #include "HAL/UnrealMemory.h"
 #include "Math/Float16.h"
+#include "Math/VectorRegister.h"
 #include "Math/UnrealMathUtility.h"
 
 namespace UCSMesh
@@ -64,6 +66,40 @@ float RadiusAt(const float (&Thickness)[16],float Depth)
     return FMath::Lerp(Thickness[Sample],Thickness[FMath::Min(Sample+1,15)],(Time-Sample*Interval)/Interval);
 }
 
+// Crossing the supporting plane (or reversing the separating vector) does
+// not imply a crossing of the finite features. Bracket one sign change over
+// the substep and check the actual closest points there. This handles
+// translation and modest deformation, not multiple crossings within a step.
+bool CrossesFeature(const TArray<V>& From,const TArray<V>& To,FIntVector4 Id,bool bFace,V Axis)
+{
+    using namespace ContactGeometry;
+    float Lo=0.f, Hi=1.f;
+    for (int32 I=0; I<18; ++I)
+    {
+        const float T=(Lo+Hi)*.5f;
+        const V A=FMath::Lerp(From[Id.X],To[Id.X],T), B=FMath::Lerp(From[Id.Y],To[Id.Y],T);
+        const V C=FMath::Lerp(From[Id.Z],To[Id.Z],T), D=FMath::Lerp(From[Id.W],To[Id.W],T);
+        float Side;
+        if (bFace)
+        {
+            const V N=(C-B)^(D-B);
+            Side=((A-B)|N)*Axis.X;
+            if (I==17)
+                return N.SizeSquared()>1.e-16f &&
+                    (A-WeightedPoint(TriangleWeights(A,B,C,D),B,C,D)).SizeSquared()<1.e-8f;
+        }
+        else
+        {
+            const auto ST=SegmentParameters(A,B,C,D,1.e-8f);
+            const V Gap=FMath::Lerp(A,B,ST.X)-FMath::Lerp(C,D,ST.Y);
+            Side=Gap|Axis;
+            if (I==17) return Gap.SizeSquared()<1.e-8f;
+        }
+        if (Side>0.f) Lo=T; else Hi=T;
+    }
+    return false;
+}
+
 bool HasSharedVertex(FIntPoint Edge,FIntVector Face)
 {
     return Edge.X==Face.X || Edge.X==Face.Y || Edge.X==Face.Z ||
@@ -79,6 +115,18 @@ FIntVector FMultiTeamContactSolver::FGrid::Cell(V Point) const
 
 void FMultiTeamContactSolver::FGrid::Update(int32 Index,const FBox3f& OldBounds,const FBox3f& NewBounds)
 {
+    if (!Blocks.IsEmpty())
+    {
+        const int32 Local=Index-FirstIndex, Lane=Local&3;
+        FBoundsBlock& Block=Blocks[Local/4];
+        for (int32 Axis=0; Axis<3; ++Axis)
+        {
+            Block.Min[Axis][Lane]=NewBounds.Min[Axis];
+            Block.Max[Axis][Lane]=NewBounds.Max[Axis];
+        }
+        Block.Valid|=1u<<Lane;
+        return;
+    }
     auto RangeFor=[&](const FBox3f& Bounds)
     {
         if (bCentreIndexed)
@@ -113,6 +161,32 @@ void FMultiTeamContactSolver::FGrid::Update(int32 Index,const FBox3f& OldBounds,
 template<typename F>
 void FMultiTeamContactSolver::FGrid::Visit(const FBox3f& Bounds,F&& Visitor) const
 {
+    if (!Blocks.IsEmpty())
+    {
+        // For small surfaces the grid cells can overlap most of the mesh.
+        // Compare four inclusive AABBs at a time, once per primitive.
+        const auto MinX=VectorSetFloat1(Bounds.Min.X), MaxX=VectorSetFloat1(Bounds.Max.X);
+        const auto MinY=VectorSetFloat1(Bounds.Min.Y), MaxY=VectorSetFloat1(Bounds.Max.Y);
+        const auto MinZ=VectorSetFloat1(Bounds.Min.Z), MaxZ=VectorSetFloat1(Bounds.Max.Z);
+        int32 Base=FirstIndex;
+        for (const FBoundsBlock& Block : Blocks)
+        {
+            auto Overlap=[&](int32 Axis,VectorRegister4Float Min,VectorRegister4Float Max)
+            {
+                return VectorBitwiseAnd(VectorCompareGE(Max,VectorLoad(Block.Min[Axis])),
+                    VectorCompareGE(VectorLoad(Block.Max[Axis]),Min));
+            };
+            const auto XY=VectorBitwiseAnd(Overlap(0,MinX,MaxX),Overlap(1,MinY,MaxY));
+            uint32 Mask=Block.Valid & VectorMaskBits(VectorBitwiseAnd(XY,Overlap(2,MinZ,MaxZ)));
+            while (Mask)
+            {
+                Visitor(Base+FMath::CountTrailingZeros(Mask));
+                Mask&=Mask-1;
+            }
+            Base+=4;
+        }
+        return;
+    }
     const FCellRange Range{Cell(Bounds.Min-V(QueryPadding)),Cell(Bounds.Max+V(QueryPadding))};
     for (int32 Index : Oversized) Visitor(Index);
     if (Range.Volume()>Cells.Num())
@@ -186,8 +260,17 @@ void FMultiTeamContactSolver::Build(TConstArrayView<FContactTeamInput> Teams)
                 DepthSum+=Input.Depth[Particle];
                 bValid &= (Input.PaintAttributes[Particle]&3)!=0;
             }
-            const float Radius=FMath::Max(0.f,RadiusAt(Input.Thickness,DepthSum/VertexCount))*Scale;
-            auto& Primitive=Team.Primitives.Add_GetRef({Id,FBox3f(ForceInit),Radius,VertexCount,bValid});
+            const int32 Slot=Team.Primitives.Num();
+            // Only shrink broadphase bounds for a single partner. Different
+            // surfaces may require different margins on the same primitive.
+            float Clearance=TNumericLimits<float>::Max();
+            if (bBoneSurfaces && Teams.Num()==2 && Input.BindClearanceCm.Num()==2)
+            {
+                const auto& Cap=Input.BindClearanceCm[1-TeamIndex];
+                if (Cap.IsValidIndex(Slot)) Clearance=.01f*Input.BindScale*Cap[Slot];
+            }
+            const float Radius=FMath::Min(Clearance,FMath::Max(0.f,RadiusAt(Input.Thickness,DepthSum/VertexCount))*Scale);
+            auto& Primitive=Team.Primitives.Add_GetRef({Id,FBox3f(ForceInit),Radius,Clearance,VertexCount,bValid});
             if (bValid)
             {
                 Primitive.Bounds=BoundsFor(Primitive);
@@ -212,8 +295,16 @@ void FMultiTeamContactSolver::Build(TConstArrayView<FContactTeamInput> Teams)
         }
         for (const FIntPoint& Edge : Input.ContactEdges) AddPrimitive(Edge.X,Edge.Y,Edge.Y,2);
         for (const FIntVector& Face : Input.Triangles) AddPrimitive(Face.X,Face.Y,Face.Z,3);
-        for (FGrid& Grid : Team.Grids)
+        const int32 Sizes[]={Team.ParticleCount,Team.EdgeCount,Team.FaceCount};
+        int32 First=0;
+        for (int32 Kind=0; Kind<3; ++Kind)
         {
+            FGrid& Grid=Team.Grids[Kind];
+            Grid.FirstIndex=First;
+            First+=Sizes[Kind];
+            Grid.Blocks.Reset();
+            if (bBoneSurfaces && !bCentreIndexed && Input.bBoneClothSurface && Sizes[Kind]<=512)
+                Grid.Blocks.AddZeroed((Sizes[Kind]+3)/4);
             Grid.Cells.Reset();
             Grid.Oversized.Reset();
             Grid.bCentreIndexed=bCentreIndexed;
@@ -271,13 +362,50 @@ void FMultiTeamContactSolver::Build(TConstArrayView<FContactTeamInput> Teams)
             for (int32 Rank=0; Rank<Team.EdgeCount; ++Rank) Team.EdgeRank[Team.EdgeOrder[Rank]]=Rank;
         }
     }
+    // Small cloth pairs can use a bounded point/face, edge/edge, face/point
+    // table instead of hashing four vertex IDs on every supplemental query.
+    // Repeated oriented primitives must still alias the same candidate key.
+    constexpr int32 MaxSlots=256*1024;
+    int32 SlotCount=0;
+    for (int32 Index=0; Index<Teams.Num(); ++Index)
+    {
+        FTeam& Team=TeamState[Index];
+        Team.PairBase.Reset();
+        Team.bUniquePrimitives=bBoneSurfaces && Teams.Num()<=32 && Teams[Index].bBoneClothSurface &&
+            Team.Primitives.Num()<=2048;
+        if (!Team.bUniquePrimitives) continue;
+        TSet<FIntPoint> Edges;
+        TSet<FIntVector> Faces;
+        Edges.Reserve(Team.EdgeCount);
+        Faces.Reserve(Team.FaceCount);
+        for (const auto& Edge : Teams[Index].ContactEdges) Edges.Add(Edge);
+        for (const auto& Face : Teams[Index].Triangles) Faces.Add(Face);
+        Team.bUniquePrimitives=Edges.Num()==Team.EdgeCount && Faces.Num()==Team.FaceCount;
+        if (Team.bUniquePrimitives) Team.PairBase.Init(INDEX_NONE,Teams.Num());
+    }
+    for (const FIntPoint& Pair : Pairs)
+    {
+        FTeam& A=TeamState[Pair.X];
+        const FTeam& B=TeamState[Pair.Y];
+        if (!A.bUniquePrimitives || !B.bUniquePrimitives) continue;
+        const int32 Size=A.ParticleCount*B.FaceCount+A.EdgeCount*B.EdgeCount+A.FaceCount*B.ParticleCount;
+        if (Size>MaxSlots-SlotCount) continue;
+        A.PairBase[Pair.Y]=SlotCount;
+        SlotCount+=Size;
+    }
+    CandidateSlots.Init(INDEX_NONE,SlotCount);
     FaceNormals.SetNumUninitialized(FaceOffset,EAllowShrinking::No);
     for (const FIntPoint& Pair : Pairs)
     {
         TeamState[Pair.X].Partners.Add(Pair.Y);
         if (Pair.Y!=Pair.X) TeamState[Pair.Y].Partners.Add(Pair.X);
+        const int32 First=Candidates.Num();
         for (int32 Index=0; Index<TeamState[Pair.X].Primitives.Num(); ++Index)
             Detect(Pair.X,Index,Pair.Y,false);
+        // The dense table guarantees unique keys. All these cloth candidates
+        // survive initial detection, so evaluate the entire pair together.
+        const auto& Bases=TeamState[Pair.X].PairBase;
+        if (!Bases.IsEmpty() && Bases[Pair.Y]!=INDEX_NONE) ActivateRange(First);
     }
 }
 
@@ -290,6 +418,11 @@ void FMultiTeamContactSolver::Detect(int32 TeamIndex,int32 PrimitiveIndex,int32 
     const FBox3f& SearchBounds=Source.Bounds;
     const auto Visit=[&](int32 TargetKind,const auto& Test)
     {
+        if (!Partner.Grids[TargetKind].Blocks.IsEmpty())
+        {
+            Partner.Grids[TargetKind].Visit(SearchBounds,Test);
+            return;
+        }
         const uint64 Stamp=++QueryStamp;
         Partner.Grids[TargetKind].Visit(SearchBounds,[&](int32 TargetIndex)
         {
@@ -303,6 +436,10 @@ void FMultiTeamContactSolver::Detect(int32 TeamIndex,int32 PrimitiveIndex,int32 
         {
             if (!bSupplement && TeamIndex==PartnerIndex && Source.VertexCount==2 &&
                 Team.EdgeRank[TargetIndex-Team.ParticleCount]<=Team.EdgeRank[PrimitiveIndex-Team.ParticleCount]) return;
+            // Both dirty sets are complete before the first supplemental query.
+            // A pair of dirty primitives was already visited from the lower team.
+            if (bSupplement && !bCentreIndexed && TeamIndex>PartnerIndex &&
+                Partner.DirtyPrimitivesMask[TargetIndex]) return;
             TestContact(TeamIndex,PrimitiveIndex,PartnerIndex,TargetIndex,bSupplement);
         });
     if (bSupplement || Source.VertexCount==1 || (Source.VertexCount==3 && TeamIndex==PartnerIndex)) return;
@@ -334,28 +471,111 @@ void FMultiTeamContactSolver::TestContact(int32 FirstTeam,int32 FirstIndex,int32
     if (Id.X==Id.Z || Id.X==Id.W || (bTriangle?Id.X==Id.Y:(Id.Y==Id.Z || Id.Y==Id.W))) return;
     if (Pins[Id.X] && Pins[Id.Y] && Pins[Id.Z] && Pins[Id.W]) return;
     const FCandidateKey Key{Id,bTriangle};
-    if (const int32* Index=KnownCandidates.Find(Key))
+    const bool bReverse=FirstTeam>SecondTeam;
+    const FTeam& Lower=bReverse?TeamSecond:TeamFirst;
+    const int32 HigherIndex=bReverse?FirstTeam:SecondTeam;
+    const int32 Base=Lower.PairBase.IsEmpty()?INDEX_NONE:Lower.PairBase[HigherIndex];
+    int32* Slot=nullptr;
+    if (Base!=INDEX_NONE)
     {
-        if (!ActiveCandidates[*Index] && Activate(Candidates[*Index],*Index,bSupplement))
-            ActiveCandidates[*Index]=true;
+        const FTeam& Higher=TeamState[HigherIndex];
+        const int32 I=bReverse?SecondIndex:FirstIndex, J=bReverse?FirstIndex:SecondIndex;
+        int32 Offset;
+        if (I<Lower.ParticleCount)
+            Offset=I*Higher.FaceCount+(J-Higher.ParticleCount-Higher.EdgeCount);
+        else if (I<Lower.ParticleCount+Lower.EdgeCount)
+            Offset=Lower.ParticleCount*Higher.FaceCount+(I-Lower.ParticleCount)*Higher.EdgeCount+(J-Higher.ParticleCount);
+        else
+            Offset=Lower.ParticleCount*Higher.FaceCount+Lower.EdgeCount*Higher.EdgeCount+
+                (I-Lower.ParticleCount-Lower.EdgeCount)*Higher.ParticleCount+J;
+        Slot=&CandidateSlots[Base+Offset];
+    }
+    const int32 Existing=Slot?*Slot:KnownCandidates.FindRef(Key,INDEX_NONE);
+    if (Existing!=INDEX_NONE)
+    {
+        // Before the first relaxation Now has not changed since ActivateRange.
+        // Supplemental EE uses the same test in refresh mode. PF does not.
+        if (Existing<FreshCandidates && !bTriangle &&
+            (Candidates[Existing].bRefresh || Candidates[Existing].bClothPair)) return;
+        if (!ActiveCandidates[Existing] && Activate(Candidates[Existing],bSupplement))
+            ActiveCandidates[Existing]=true;
         return;
     }
     const FTeam& TeamA=TeamState[bSwap?SecondTeam:FirstTeam];
     const FTeam& TeamB=TeamState[bSwap?FirstTeam:SecondTeam];
     const int32 FaceIndex=bTriangle?TeamB.FaceOffset+(bSwap?FirstIndex:SecondIndex)-TeamB.ParticleCount-TeamB.EdgeCount:INDEX_NONE;
-    FCandidate Candidate{Key,FFloat16(First.Thickness+Second.Thickness).GetFloat(),0.f,V::ZeroVector,
-        TeamA.bRecover || TeamB.bRecover,TeamA.bRefresh || TeamB.bRefresh || TeamA.bStatic || TeamB.bStatic,
-        TeamA.RecoveryKey>TeamB.RecoveryKey?-1:1,FaceIndex};
-    const int32 Index=Candidates.Num();
-    if (Activate(Candidate,Index,bSupplement))
+    const float Sum=First.Thickness+Second.Thickness;
+    // Spring pairs keep their original law without disabling cloth/cloth pairs in the same group.
+    const bool bClothPair=bBoneSurfaces && ActiveInputs[FirstTeam].bBoneClothSurface &&
+        ActiveInputs[SecondTeam].bBoneClothSurface;
+    float Target=bClothPair?FMath::Min3(Sum,First.Clearance,Second.Clearance):FFloat16(Sum).GetFloat();
+    if (bClothPair && ActiveInputs.Num()>2)
     {
-        KnownCandidates.Add(Key,Index);
+        auto Limit=[&](int32 Team,int32 Partner,int32 Slot)
+        {
+            const auto& Input=ActiveInputs[Team];
+            if (!Input.BindClearanceCm.IsValidIndex(Partner)) return;
+            const auto& Cap=Input.BindClearanceCm[Partner];
+            if (Cap.IsValidIndex(Slot)) Target=FMath::Min(Target,.01f*Input.BindScale*Cap[Slot]);
+        };
+        Limit(FirstTeam,SecondTeam,FirstIndex);
+        Limit(SecondTeam,FirstTeam,SecondIndex);
+    }
+    FCandidate Candidate{Key,Target,0.f,V::ZeroVector,
+        TeamA.bRecover || TeamB.bRecover,TeamA.bRefresh || TeamB.bRefresh || TeamA.bStatic || TeamB.bStatic,
+        TeamA.RecoveryKey>TeamB.RecoveryKey?-1:1,FaceIndex,bClothPair};
+    const int32 Index=Candidates.Num();
+    // The grid includes a motion margin. Keep dormant overlapping features for
+    // the next substep even when neither endpoint has moved enough to rehash.
+    const bool bActive=(!Slot || bSupplement) && Activate(Candidate,bSupplement);
+    if (bActive || bClothPair)
+    {
+        if (Slot) *Slot=Index;
+        else KnownCandidates.Add(Key,Index);
         Candidates.Add(Candidate);
-        ActiveCandidates.Add(true);
+        ActiveCandidates.Add(bActive);
     }
 }
 
-bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,int32 CandidateIndex,bool bSupplement)
+bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,bool bSupplement)
+{
+    return ActivateInto(Candidate,bSupplement,Contacts,NumPointFaceContacts,bRecoveredOverlap);
+}
+
+void FMultiTeamContactSolver::ActivateRange(int32 First)
+{
+    const int32 Count=Candidates.Num()-First;
+    if (Count<4096)
+    {
+        for (int32 Index=First; Index<Candidates.Num(); ++Index)
+            ActiveCandidates[Index]=Activate(Candidates[Index],false);
+        return;
+    }
+    const int32 NumShards=FMath::Min(8,1+(Count-1)/2048);
+    if (ActivationShards.Num()<NumShards) ActivationShards.SetNum(NumShards);
+    ParallelFor(TEXT("UCS.ActivateContacts"),NumShards,1,[&](int32 S)
+    {
+        auto& Shard=ActivationShards[S];
+        Shard.Output.Reset();
+        Shard.PointFaces=0;
+        Shard.bRecovered=false;
+        const int32 Begin=First+int32(int64(Count)*S/NumShards);
+        const int32 End=First+int32(int64(Count)*(S+1)/NumShards);
+        for (int32 I=Begin; I<End; ++I)
+            ActiveCandidates[I]=ActivateInto(Candidates[I],false,Shard.Output,Shard.PointFaces,Shard.bRecovered);
+    });
+    // Keep the same reduction order irrespective of scheduling.
+    for (int32 S=0; S<NumShards; ++S)
+    {
+        const auto& Shard=ActivationShards[S];
+        Contacts.Append(Shard.Output);
+        NumPointFaceContacts+=Shard.PointFaces;
+        bRecoveredOverlap|=Shard.bRecovered;
+    }
+}
+
+bool FMultiTeamContactSolver::ActivateInto(FCandidate& Candidate,bool bSupplement,
+    TArray<FContact>& Output,int32& PointFaces,bool& bRecovered) const
 {
     using namespace ContactGeometry;
     const FIntVector4 Id=Candidate.Key.Id;
@@ -372,13 +592,24 @@ bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,int32 CandidateInde
         {
             if (!Candidate.bRecover || FaceNormal.IsNearlyZero()) return false;
             const V Motion=Now[Id.X]-A-WeightedPoint(W,Now[Id.Y]-B,Now[Id.Z]-C,Now[Id.W]-D);
-            const float Side=Candidate.Side!=0.f?Candidate.Side:((FaceNormal|Motion)<0.f?-1.f:1.f);
+            float Side=Candidate.Side!=0.f?Candidate.Side:((FaceNormal|Motion)<0.f?-1.f:1.f);
+            if (Candidate.bClothPair && Candidate.Side==0.f && FMath::Abs(FaceNormal|Motion)<1.e-7f)
+            {
+                // No previous separation or motion: reciprocal contacts must
+                // choose opposite sides, independent of triangle winding.
+                const V Abs=FaceNormal.GetAbs();
+                const int32 Axis=Abs.X>=Abs.Y?(Abs.X>=Abs.Z?0:2):(Abs.Y>=Abs.Z?1:2);
+                Side=FMath::Sign(FaceNormal[Axis])*float(Candidate.RecoverySign);
+            }
             Normal=Side*FaceNormal;
-            bRecoveredOverlap=true;
+            bRecovered=true;
         }
         else Normal=Separation/Distance;
         const V Motion=Now[Id.X]-A-WeightedPoint(W,Now[Id.Y]-B,Now[Id.Z]-C,Now[Id.W]-D);
-        if (Distance+(Normal|Motion)>=3.f*Thickness)
+        const V NewB=Now[Id.Y],NewC=Now[Id.Z],NewD=Now[Id.W];
+        const float OldSide=(A-B)|FaceNormal;
+        const bool bMayCross=Candidate.bClothPair && OldSide*(((NewC-NewB)^(NewD-NewB))|(Now[Id.X]-NewB))<0.f;
+        if (!bMayCross && Distance+(Normal|Motion)>=3.f*Thickness)
         {
             if (!bSupplement) return false;
             const V P=Now[Id.X], Q=Now[Id.Y], R=Now[Id.Z], S=Now[Id.W];
@@ -387,11 +618,11 @@ bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,int32 CandidateInde
         if (Candidate.Side==0.f)
         {
             const float Alignment=FaceNormal|Normal;
-            if (FMath::Abs(Alignment)<.5f) return false;
+            if (!bMayCross && FMath::Abs(Alignment)<.5f) return false;
             Candidate.Side=FMath::Sign(Alignment);
         }
-        Contacts.Add({CandidateIndex,0,FVector4f(1.f,-W.X,-W.Y,-W.Z),V::ZeroVector});
-        ++NumPointFaceContacts;
+        Output.Add({Id,V::ZeroVector,Thickness,Candidate.Side,0.f,Candidate.FaceIndex,0,false,Candidate.bClothPair});
+        ++PointFaces;
         return true;
     }
 
@@ -406,6 +637,12 @@ bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,int32 CandidateInde
         {
             const V AxisA=B-A, AxisB=D-C;
             Candidate.RecoveryNormal=(AxisA^AxisB).GetSafeNormal(1.e-20f);
+            if (Candidate.bClothPair && !Candidate.RecoveryNormal.IsNearlyZero())
+            {
+                const V Abs=Candidate.RecoveryNormal.GetAbs();
+                const int32 Axis=Abs.X>=Abs.Y?(Abs.X>=Abs.Z?0:2):(Abs.Y>=Abs.Z?1:2);
+                Candidate.RecoveryNormal*=FMath::Sign(Candidate.RecoveryNormal[Axis])*float(Candidate.RecoverySign);
+            }
             if (Candidate.RecoveryNormal.IsNearlyZero())
             {
                 V Axis=(AxisA.SizeSquared()>=AxisB.SizeSquared()?AxisA:AxisB).GetSafeNormal();
@@ -418,22 +655,23 @@ bool FMultiTeamContactSolver::Activate(FCandidate& Candidate,int32 CandidateInde
             }
         }
         Normal=Candidate.RecoveryNormal;
-        bRecoveredOverlap=true;
+        bRecovered=true;
     }
     else Normal=Separation/Distance;
     const V MotionA=FMath::Lerp(Now[Id.X]-A,Now[Id.Y]-B,ST.X);
     const V MotionB=FMath::Lerp(Now[Id.Z]-C,Now[Id.W]-D,ST.Y);
     float DistanceAtPrediction=Distance+(Normal|MotionA)-(Normal|MotionB);
-    if (Candidate.bRefresh || bSupplement)
+    if (DistanceAtPrediction>3.f*Thickness && (Candidate.bRefresh || bSupplement || Candidate.bClothPair))
     {
         const auto Current=SegmentParameters(Now[Id.X],Now[Id.Y],Now[Id.Z],Now[Id.W],1.e-8f);
         DistanceAtPrediction=FMath::Min(DistanceAtPrediction,
             (FMath::Lerp(Now[Id.X],Now[Id.Y],Current.X)-FMath::Lerp(Now[Id.Z],Now[Id.W],Current.Y)).Size());
     }
     if (DistanceAtPrediction>3.f*Thickness) return false;
-    const float U=FFloat16(ST.X).GetFloat(), W=FFloat16(ST.Y).GetFloat();
+    const bool bRefresh=Candidate.bRefresh || Candidate.bClothPair;
+    const float U=bRefresh?0.f:FFloat16(ST.X).GetFloat(), W=bRefresh?0.f:FFloat16(ST.Y).GetFloat();
     Normal=V(FFloat16(Normal.X).GetFloat(),FFloat16(Normal.Y).GetFloat(),FFloat16(Normal.Z).GetFloat());
-    Contacts.Add({CandidateIndex,0,FVector4f(1.f-U,U,W-1.f,-W),Normal});
+    Output.Add({Id,Normal,Thickness,U,W,INDEX_NONE,0,bRefresh,Candidate.bClothPair});
     return true;
 }
 
@@ -510,23 +748,22 @@ float FMultiTeamContactSolver::Relax()
         for (int32 ContactIndex=Begin; ContactIndex<End; ++ContactIndex)
         {
             FContact& Contact=Contacts[ContactIndex];
-            const FCandidate& Candidate=Candidates[Contact.CandidateIndex];
-            const FIntVector4 Id=Candidate.Key.Id;
+            const FIntVector4 Id=Contact.Id;
             if (Contact.RejectedAt && LastMoved[Id.X]<=Contact.RejectedAt && LastMoved[Id.Y]<=Contact.RejectedAt &&
                 LastMoved[Id.Z]<=Contact.RejectedAt && LastMoved[Id.W]<=Contact.RejectedAt) continue;
 
             const V A=Now[Id.X], B=Now[Id.Y], C=Now[Id.Z], D=Now[Id.W];
-            const float Thickness=Candidate.Thickness;
-            FVector4f W=Contact.Weight;
+            const float Thickness=Contact.Thickness;
+            FVector4f W;
             V Normal=Contact.Normal;
             float Penetration;
-            if (Candidate.Key.bTriangle)
+            if (Contact.FaceIndex!=INDEX_NONE)
             {
                 const bool bSeparated=!bCentreIndexed &&
                     (PointOutsideAxis(A.X,B.X,C.X,D.X,Thickness) ||
                      PointOutsideAxis(A.Y,B.Y,C.Y,D.Y,Thickness) ||
                      PointOutsideAxis(A.Z,B.Z,C.Z,D.Z,Thickness));
-                Normal=FaceNormals[Candidate.FaceIndex]*Candidate.Side;
+                Normal=FaceNormals[Contact.FaceIndex]*Contact.SideOrU;
                 const float SignedDistance=Normal|(A-B);
                 // Retain unilateral recovery when a point has crossed the face plane.
                 if ((bSeparated && SignedDistance>=0.f) || SignedDistance>=Thickness || Normal.IsNearlyZero())
@@ -537,6 +774,19 @@ float FMultiTeamContactSolver::Relax()
                 const V Bary=TriangleWeights(A,B,C,D);
                 W=FVector4f(1.f,-Bary.X,-Bary.Y,-Bary.Z);
                 Penetration=Thickness-SignedDistance;
+                if (Contact.bClothPair)
+                {
+                    const V Gap=A-WeightedPoint(Bary,B,C,D);
+                    const bool bCrossed=SignedDistance<0.f &&
+                        CrossesFeature(Old,Now,Id,true,V(Contact.SideOrU,0,0));
+                    if (!bCrossed)
+                    {
+                        const float Distance=Gap.Size();
+                        if (Distance>=Thickness) { Contact.RejectedAt=RelaxRevision; continue; }
+                        if (Distance>1.e-7f) Normal=Gap/Distance;
+                        Penetration=Thickness-Distance;
+                    }
+                }
             }
             else
             {
@@ -556,15 +806,25 @@ float FMultiTeamContactSolver::Relax()
                         continue;
                     }
                 }
-                if (Candidate.bRefresh)
+                V Delta;
+                if (Contact.bRefresh)
                 {
                     const FVector2f ST=SegmentParameters(A,B,C,D,1.e-8f);
-                    const V Separation=FMath::Lerp(A,B,ST.X)-FMath::Lerp(C,D,ST.Y);
-                    const V CurrentNormal=Separation.GetSafeNormal(1.e-20f);
-                    if (!CurrentNormal.IsNearlyZero()) Normal=(CurrentNormal|Normal)<0.f?-CurrentNormal:CurrentNormal;
+                    Delta=FMath::Lerp(A,B,ST.X)-FMath::Lerp(C,D,ST.Y);
+                    const V CurrentNormal=Delta.GetSafeNormal(1.e-20f);
+                    if (!CurrentNormal.IsNearlyZero())
+                    {
+                        const bool bReverse=(CurrentNormal|Normal)<0.f &&
+                            (!Contact.bClothPair || CrossesFeature(Old,Now,Id,false,Normal));
+                        Normal=bReverse?-CurrentNormal:CurrentNormal;
+                    }
                     W=FVector4f(1.f-ST.X,ST.X,ST.Y-1.f,-ST.Y);
                 }
-                const V Delta=FMath::Lerp(A,B,W.Y)-FMath::Lerp(C,D,-W.W);
+                else
+                {
+                    W=FVector4f(1.f-Contact.SideOrU,Contact.SideOrU,Contact.W-1.f,-Contact.W);
+                    Delta=FMath::Lerp(A,B,W.Y)-FMath::Lerp(C,D,-W.W);
+                }
                 const float SignedDistance=Normal|Delta;
                 Penetration=Thickness-SignedDistance;
                 if (Penetration<0.f || (bSeparated && SignedDistance>=0.f))
@@ -575,18 +835,36 @@ float FMultiTeamContactSolver::Relax()
             }
 
             bool Duplicate[4]{};
-            if (Candidate.Key.bTriangle?(Id.Y==Id.Z || Id.Y==Id.W || Id.Z==Id.W):(Id.X==Id.Y || Id.Z==Id.W))
+            if (Contact.FaceIndex!=INDEX_NONE?(Id.Y==Id.Z || Id.Y==Id.W || Id.Z==Id.W):(Id.X==Id.Y || Id.Z==Id.W))
                 for (int32 K=1; K<4; ++K)
                     for (int32 J=0; J<K; ++J)
                         if (Id[J]==Id[K]) { W[J]+=W[K]; W[K]=0.f; Duplicate[K]=true; break; }
             float Weight=0.f;
-            for (int32 K=0; K<4; ++K) Weight+=InverseMass[Id[K]]*W[K]*W[K];
-            if (Weight<=0.f) continue;
+            if (Contact.bClothPair)
+            {
+                // Pinned vertices cannot absorb a correction. Fade the target
+                // only where BOTH contact points have little mobility. Bound
+                // the gain for small barycentric weights near an anchor.
+                float FreeA=0.f, FreeB=0.f, MaxInv=0.f;
+                for (int32 K=0; K<4; ++K)
+                {
+                    if (Pins[Id[K]] || W[K]==0.f) continue;
+                    (W[K]>0.f?FreeA:FreeB)+=FMath::Abs(W[K]);
+                    MaxInv=FMath::Max(MaxInv,InverseMass[Id[K]]*FMath::Abs(W[K]));
+                    Weight+=InverseMass[Id[K]]*W[K]*W[K];
+                }
+                Penetration-=Thickness*(1.f-FMath::Min(1.f,FMath::Max(FreeA,FreeB)));
+                if (Penetration<=0.f) { Contact.RejectedAt=RelaxRevision; continue; }
+                Weight=FMath::Max(Weight,.5f*MaxInv);
+            }
+            else
+                for (int32 K=0; K<4; ++K) Weight+=InverseMass[Id[K]]*W[K]*W[K];
+            if (Weight<=0.f) { Contact.RejectedAt=RelaxRevision; continue; }
             const float Correction=Penetration/Weight;
             for (int32 K=0; K<4; ++K)
             {
                 const int32 Index=Id[K];
-                if (Duplicate[K] || Pins[Index] || IntersectionFlags[Index]) continue;
+                if (Duplicate[K] || Pins[Index] || (Contact.bClothPair?W[K]==0.f:IntersectionFlags[Index])) continue;
                 const V Push=(Normal*W[K])*(Correction*InverseMass[Index])*1.e6f;
                 FAdjustment& Sum=LocalChange[Index];
                 if (LocalCounts[Index]++==0)
@@ -670,6 +948,7 @@ float FMultiTeamContactSolver::Relax()
 
 FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Teams,TConstArrayView<FIntPoint> InPairs,bool bSelf,bool bLegacyBroadphase)
 {
+    TGuardValue<TConstArrayView<FContactTeamInput>> InputScope(ActiveInputs,Teams);
     NormalizedPairs.Reset();
     for (FIntPoint Pair : InPairs)
     {
@@ -687,6 +966,11 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
     TeamState.SetNum(Teams.Num(),EAllowShrinking::No);
     int32 Total=0;
     bool bStatic=false;
+    bool bSurfaces=false;
+    if (!bSelf && !bLegacyBroadphase)
+        for (const FIntPoint Pair : NormalizedPairs)
+            bSurfaces |= Teams[Pair.X].bBoneClothSurface && Teams[Pair.Y].bBoneClothSurface;
+    bool bAllCloth=bSurfaces;
     for (int32 Index=0; Index<Teams.Num(); ++Index)
     {
         const FContactTeamInput& Input=Teams[Index];
@@ -708,8 +992,11 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
         Team.bRefresh=Input.bRefreshEdgeParameters;
         Team.RecoveryKey=Input.ContactRecoveryKey;
         bStatic |= Team.bStatic;
+        bAllCloth &= Input.bBoneClothSurface;
         Total+=Count;
     }
+    bChanged |= bBoneSurfaces!=bSurfaces;
+    bBoneSurfaces=bSurfaces;
     const bool bUseCentres=bSelf || (bLegacyBroadphase && !bStatic);
     bChanged |= bCentreIndexed!=bUseCentres;
     bCentreIndexed=bUseCentres;
@@ -723,7 +1010,9 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
         IntersectionFlags.Reset();
     }
     if (Total==0) return FIntVector::ZeroValue;
-    bRefreshGrid=bStatic && !bSelfContact;
+    // Additional substeps can enter cells not queried on the first step,
+    // even without any static projection callback.
+    bRefreshGrid=!bSelfContact && (bStatic || bBoneSurfaces);
     bGridDirty=false;
     Now.SetNumUninitialized(Total);
     Old.SetNumUninitialized(Total);
@@ -765,8 +1054,7 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
     if (!bBuilt) Build(Teams);
     else
     {
-        for (int32 Index=0; Index<Candidates.Num(); ++Index)
-            ActiveCandidates[Index]=Activate(Candidates[Index],Index,false);
+        ActivateRange(0);
         if (bRefreshGrid)
         {
             for (int32 Index=0; Index<Teams.Num(); ++Index)
@@ -776,7 +1064,11 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
                     for (TConstSetBitIterator<> Particle(*Dirty); Particle; ++Particle)
                         MarkGridDirty(Team,Particle.GetIndex());
             }
-            if (bGridDirty) UpdateDirtyPrimitives();
+            if (bGridDirty)
+            {
+                TGuardValue<int32> FreshScope(FreshCandidates,Candidates.Num());
+                UpdateDirtyPrimitives();
+            }
         }
     }
     auto ProjectStaticTeam=[&](int32 Index)
@@ -813,7 +1105,11 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
     for (int32 Iteration=0; Iteration<Maximum; ++Iteration)
     {
         const float Residual=Relax()*100.f;
-        if (!bStatic) continue;
+        if (!bStatic)
+        {
+            if (bGridDirty && Iteration+1<Maximum) UpdateDirtyPrimitives();
+            continue;
+        }
         float StaticCorrection=0.f;
         for (int32 Index=0; Index<Teams.Num(); ++Index)
             if (TeamState[Index].bStatic)
@@ -823,6 +1119,8 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
         bSignificantStatic |= StaticCorrection>.01f;
         bStaticPressure |= StaticCorrection>.001f;
         const int32 Minimum=bStaticPressure?FMath::Max(Baseline,8):Baseline;
+        if (bAllCloth && !bRecoveredOverlap &&
+            Residual<.001f && StaticCorrection<.001f && !bGridDirty && Before==Contacts.Num()) break;
         if (Iteration+1>=Minimum && Residual<.01f && StaticCorrection<.01f && !bGridDirty && Before==Contacts.Num()) break;
     }
 

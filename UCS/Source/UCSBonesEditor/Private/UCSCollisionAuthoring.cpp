@@ -100,10 +100,15 @@ FText Add(UPhysicsAsset* Asset, USkeletalMesh* Mesh, FName Bone, EUCSAuthorShape
     FUCSBoneCollider Shape, Other;
     Shape.Bone.BoneName = Bone;
     Shape.Shape = Kind == EUCSAuthorShape::Sphere ? EUCSColliderType::Sphere : EUCSColliderType::Capsule;
-    Shape.Axis = Kind == EUCSAuthorShape::Sphere ? FVector::ZeroVector : FVector(0,0,10);
+    // Author the default sizes in component centimetres, then store bone-local dimensions.
+    const auto BindScale = Ref.GetBoneAbsoluteTransform(Index).GetScale3D().GetAbs();
+    const double RadiusScale = BindScale.GetMax();
+    if (RadiusScale <= UE_SMALL_NUMBER || (Kind != EUCSAuthorShape::Sphere && BindScale.Z <= UE_SMALL_NUMBER))
+        return FText::FromString(TEXT("所选骨骼的绑定缩放为零。"));
+    Shape.Axis = Kind == EUCSAuthorShape::Sphere ? FVector::ZeroVector : FVector(0,0,10. / BindScale.Z);
     Shape.Offset = -Shape.Axis * .5;
-    Shape.Radius = 3;
-    Shape.EndRadius = Kind == EUCSAuthorShape::Tapered ? 2 : 3;
+    Shape.Radius = float(3. / RadiusScale);
+    Shape.EndRadius = float((Kind == EUCSAuthorShape::Tapered ? 2. : 3.) / RadiusScale);
     Shape.bMirror = Mirror;
     Shape.MirrorBone.BoneName = Opposite;
     if (Mirror && !Shape.MakeMirror(Ref, Other))

@@ -291,16 +291,24 @@ private:
     TSharedPtr<struct FAnimNode_UCSJointBones> MutualRuntime;
     bool IsMutualOwner() const;
     void ResetStandaloneDynamics();
+    struct FProjectionRegion
+    {
+        FBox Bounds{ForceInit};
+        uint64 Mask=0;
+    };
     struct FSimulationFrame
     {
         FTransform World;
         bool bPlanar=false, bSpring=false;
         FVector PlaneNormal, ContactPlaneNormal, Signs;
         double Scale=1., DisplayWeight=1.;
-        float Step=0, PrevFrame=0, PreviousUpdate=0;
+        float Step=0;
+        double PrevFrame=0, PreviousUpdate=0;
         int32 Count=0;
         TArray<FTransform,TInlineAllocator<64>> Poses;
         TArray<FUCSContactShape> Shapes, FrameShapes, StartShapes;
+        // Invalidated at the start of each mutual solve, including display.
+        TArray<FProjectionRegion> ProjectionRegions;
         TArray<FVector,TInlineAllocator<64>> Targets, RootAccelerations, Display;
     };
     bool PrepareSimulationFrame(FComponentSpacePoseContext& Output, FSimulationFrame& Frame);
@@ -324,7 +332,7 @@ private:
     void ReconcileMutualSpring(FSimulationFrame& Frame, bool bDisplay);
     void ProjectRemainingContacts(TArrayView<const FUCSContactShape> Shapes, double Scale, const FVector& PlaneNormal,
         TFunctionRef<const FVector&(int32)> Position, TFunctionRef<void(int32, const FVector&)> ApplyCorrection,
-        bool bConverge = false) const;
+        TArray<FProjectionRegion>* Regions = nullptr) const;
     void SolveClothLinks(TArrayView<const FVector> Targets, double Step, TFunctionRef<void()> ApplyEdgeContacts);
     TArray<FCrossLink> Links;
     TArray<FIntVector> Faces;
@@ -344,7 +352,7 @@ private:
     TArray<FParticle> Particles;
     TArray<FUCSContactShape> PreviousShapes;
     double Pending = 0, SimTime = 0;
-    float FrameTime=0, StepTime=0, LastUpdateTime=0;
+    double FrameTime=0, StepTime=0, LastUpdateTime=0;
     FVector SmoothedVelocity=FVector::ZeroVector;
     bool bReset = true;
     FVector LastOrigin = FVector::ZeroVector;

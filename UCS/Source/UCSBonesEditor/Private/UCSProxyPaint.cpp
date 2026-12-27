@@ -206,6 +206,13 @@ void SUCSProxyCanvas::Refresh()
     ProxyFaces = Faces.Num();
     if (Message.IsEmpty() && bSourceSurface)
         Message = Asset->ReadSourceSurface(Points, Faces, Saved, Diagnostics.RestNormals);
+    if (!Message.IsEmpty())
+    {
+        Points.Reset();
+        Faces.Reset();
+        Saved.Reset();
+        Diagnostics = {};
+    }
     Preview = Saved;
     FrameGeometry();
 }
@@ -321,10 +328,10 @@ bool SUCSProxyCanvas::IsVisible(int32 I, const TArray<FVector>& P) const
 FLinearColor SUCSProxyCanvas::Color(uint8 A) const
 {
     if (Brush == EBrush::MotionOn || Brush == EBrush::MotionOff)
-        return (A & 8) ? FLinearColor(1,.22,.05) : FLinearColor(.1,.85,.32);
-    if (A & 2) return FLinearColor(.12,.68,1);
-    if (A & 1) return FLinearColor(1,.64,.04);
-    return FLinearColor(.48,.48,.48);
+        return (A & 8) ? FLinearColor(1,.22f,.05f) : FLinearColor(.1f,.85f,.32f);
+    if (A & 2) return FLinearColor(.12f,.68f,1);
+    if (A & 1) return FLinearColor(1,.64f,.04f);
+    return FLinearColor(.48f,.48f,.48f);
 }
 
 void SUCSProxyCanvas::DrawColliders(const FGeometry& G, FSlateWindowElementList& Out, int32 Layer) const
@@ -370,13 +377,13 @@ int32 SUCSProxyCanvas::OnPaint(const FPaintArgs&, const FGeometry& G, const FSla
     int32 Layer, const FWidgetStyle&, bool) const
 {
     const auto* White = FCoreStyle::Get().GetBrush("WhiteBrush");
-    FSlateDrawElement::MakeBox(Out, Layer, G.ToPaintGeometry(), White, ESlateDrawEffect::None, FLinearColor(.022,.025,.031));
+    FSlateDrawElement::MakeBox(Out, Layer, G.ToPaintGeometry(), White, ESlateDrawEffect::None, FLinearColor(.022f,.025f,.031f));
     const auto& P = Project(G.GetLocalSize());
     for (const auto& F : Faces)
     {
         TArray<FVector2f> Line;
         for (int I : {F.X,F.Y,F.Z,F.X}) Line.Emplace(P[I].X,P[I].Y);
-        FSlateDrawElement::MakeLines(Out, Layer+1, G.ToPaintGeometry(), Line, ESlateDrawEffect::None, FLinearColor(.18,.20,.22), true);
+        FSlateDrawElement::MakeLines(Out, Layer+1, G.ToPaintGeometry(), Line, ESlateDrawEffect::None, FLinearColor(.18f,.20f,.22f), true);
     }
     for (int32 I=0; I<P.Num(); ++I)
     {

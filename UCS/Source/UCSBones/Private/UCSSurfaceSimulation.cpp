@@ -251,6 +251,12 @@ static bool ReadBindSkin(TConstArrayView<uint8> Bytes, int32 VertexCount,
             Reader << W.Id[K] << W.Weight[K];
             if (!Bones.IsValidIndex(W.Id[K]) || !FMath::IsFinite(W.Weight[K]) || W.Weight[K] < 0.f) return false;
             Total += W.Weight[K];
+            // The merge and initial-pose passes consume a dense, descending prefix.
+            for (int J = K; J > 0 && W.Weight[J] > W.Weight[J-1]; --J)
+            {
+                Swap(W.Weight[J], W.Weight[J-1]);
+                Swap(W.Id[J], W.Id[J-1]);
+            }
         }
         if (!FMath::IsNearlyEqual(Total, 1.f, .001f)) return false;
     }
@@ -264,6 +270,10 @@ bool FSurfaceSimulation::Build(TConstArrayView<V> Surface, TConstArrayView<V> No
 {
     if (Surface.IsEmpty() || Surface.Num() != Normals.Num() || Faces.IsEmpty() || InSettings.Paint.IsEmpty())
         return false;
+    for (const V& P : Surface) if (P.ContainsNaN()) return false;
+    for (const V& P : Normals) if (P.ContainsNaN()) return false;
+    for (const V& P : AuthoringMetres) if (P.ContainsNaN()) return false;
+    for (const auto& Paint : InSettings.Paint) if (Paint.Point.ContainsNaN()) return false;
     for (const auto& Face : Faces)
         if (!Surface.IsValidIndex(Face.X) || !Surface.IsValidIndex(Face.Y) || !Surface.IsValidIndex(Face.Z)) return false;
     *this = FSurfaceSimulation();
@@ -719,6 +729,7 @@ bool FSurfaceSimulation::Build(TConstArrayView<V> Surface, TConstArrayView<V> No
                 Nearest = &Paint;
             }
         }
+        if (!Nearest) return false;
         MotionEnabled.Add((Nearest->Attribute & 8) == 0);
         PaintAttributes.Add(Nearest->Attribute);
         Fixed[I] = (Nearest->Attribute & 2) == 0;
@@ -903,6 +914,28 @@ bool FSurfaceSimulation::StartFromBuiltData(const FSkirtSettings& InSettings, in
         return false;
     for (const auto& Face : Triangles)
         if (!Rest.IsValidIndex(Face.X) || !Rest.IsValidIndex(Face.Y) || !Rest.IsValidIndex(Face.Z)) return false;
+    // Serialized constraints are indexed every substep. Validate once, before Reset uses the pose.
+    TBitArray<> Seen(false, N);
+    if (RestCenter.ContainsNaN()) return false;
+    for (int32 I : Order)
+    {
+        if (!Rest.IsValidIndex(I) || Seen[I] || !Rest.IsValidIndex(Root[I]) || !Fixed[Root[I]] ||
+            Rest[I].ContainsNaN() || RestNormal[I].ContainsNaN() || RestTangent[I].ContainsNaN() ||
+            InitialPose()[I].ContainsNaN() || !FMath::IsFinite(Depth[I]) ||
+            (!BoneWeights.IsEmpty() && !FMath::IsFinite(BoneWeights[I]))) return false;
+        const int32 P = Parent[I];
+        if (Fixed[I] ? (P != INDEX_NONE || Root[I] != I) :
+            (!Rest.IsValidIndex(P) || !Seen[P] || Root[P] != Root[I])) return false;
+        for (int32 J : DistanceLinks[I]) if (!Rest.IsValidIndex(J)) return false;
+        Seen[I] = true;
+    }
+    for (const auto& E : ContactEdges)
+        if (!Rest.IsValidIndex(E.X) || !Rest.IsValidIndex(E.Y)) return false;
+    for (const auto& E : Edges)
+        if (!Rest.IsValidIndex(E.A) || !Rest.IsValidIndex(E.B) || !FMath::IsFinite(E.Length)) return false;
+    for (const auto& H : Hinges)
+        if (!Rest.IsValidIndex(H.A) || !Rest.IsValidIndex(H.B) || !Rest.IsValidIndex(H.C) ||
+            !Rest.IsValidIndex(H.D) || !FMath::IsFinite(H.Angle)) return false;
     Settings = InSettings;
     Reset();
     return true;
@@ -1212,7 +1245,15 @@ void FSurfaceSimulation::FinalizeDisplayPose(const FStepFrame& Frame)
         LastBoneShift = BoneShift;
     }
     else { ContactCounts.X=0; ContactCounts.Y=0; }
-    float T = (FrameTime - PreviousTime) / (SolverTime + Dt - PreviousTime);
+    const float Interval = SolverTime + Dt - PreviousTime;
+    const float T = Interval > SMALL_NUMBER ? (FrameTime - PreviousTime) / Interval : 1.f;
+    // Keep the three relative clocks on the same epoch while 1/90 is still representable.
+    if (FrameTime > 1024.f)
+    {
+        FrameTime -= 512.f;
+        SolverTime -= 512.f;
+        PriorUpdatedTime -= 512.f;
+    }
     const float Blend = FMath::Min(1.f, Steps * Dt / FMath::Max(Settings.StabilizationTime, SMALL_NUMBER));
     for (int I = 0; I < Rest.Num(); ++I)
     {

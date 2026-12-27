@@ -305,8 +305,8 @@ FString UUCSMeshPrebuild::ResolveEquipmentColliders(USkeletalMesh* Mesh, TArray<
         UUCSGarmentRig::GetBonePaths(Skeleton, Paths);
         for (const auto& C : Shared)
         {
-            const int32 Bone = Skeleton.FindBoneIndex(C.Bone.BoneName);
-            if (Bone == INDEX_NONE) return TEXT("静态碰撞体缺少绑定骨骼：") + C.Bone.BoneName.ToString();
+            const int32 Bone = Skeleton.FindRawBoneIndex(C.Bone.BoneName);
+            if (!Paths.IsValidIndex(Bone)) return TEXT("静态碰撞体缺少绑定骨骼：") + C.Bone.BoneName.ToString();
             auto& Shape = Shapes.AddDefaulted_GetRef();
             Shape.BonePath = Paths[Bone].ToString();
             Shape.Start = C.Offset;
@@ -446,7 +446,8 @@ bool UUCSMeshPrebuild::GetSourcePaths(FString& Input, FString& Base) const
         for (const auto& Pair : SourceHashes)
         {
             if (Pair.Key.EndsWith(TEXT(".selection"))) Base = Full(Pair.Key.LeftChop(10));
-            else if (!Pair.Key.EndsWith(TEXT(".map")) && !Pair.Key.EndsWith(TEXT(".source")) && !Pair.Key.EndsWith(TEXT(".bind")))
+            else if (!Pair.Key.EndsWith(TEXT(".map")) && !Pair.Key.EndsWith(TEXT(".source")) && !Pair.Key.EndsWith(TEXT(".bind")) &&
+                     !Pair.Key.EndsWith(TEXT(".bindskin")))
                 Input = Full(Pair.Key);
         }
     }
@@ -565,8 +566,9 @@ FString UUCSMeshPrebuild::BakeWithPaint(USkeletalMeshComponent* Component, const
     if (AssetBase.IsEmpty()) return TEXT("缺少布料资产基础路径");
     const FString Base = AssetBase;
     const FString OptionalRest = Base + TEXT(".source");
+    const FString OptionalSkin = Base + TEXT(".bindskin");
     TArray<FString> Files = {InputFile.IsEmpty() ? Base + TEXT(".inputs") : InputFile, Base + TEXT(".bind"),
-        Base + TEXT(".map"), OptionalRest, Base + TEXT(".selection")};
+        Base + TEXT(".map"), OptionalRest, Base + TEXT(".selection"), OptionalSkin};
     FBufferArchive KeyBytes;
     int32 Format = CurrentFormat, BuilderVersionKey = CurrentBuilder, SourceVersion = CurrentRuntimeSource;
     bool bDefault = AssetBase.IsEmpty();
@@ -578,7 +580,7 @@ FString UUCSMeshPrebuild::BakeWithPaint(USkeletalMeshComponent* Component, const
         FString Path = FPaths::ConvertRelativePathToFull(File);
         FString Hash = FileDigest(Path);
         KeyBytes << Hash;
-        if (Hash.IsEmpty() || (Hash == Missing && File != OptionalRest)) return TEXT("Missing build source: ") + Path;
+        if (Hash.IsEmpty() || (Hash == Missing && File != OptionalRest && File != OptionalSkin)) return TEXT("Missing build source: ") + Path;
         FPaths::MakePathRelativeTo(Path, *FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
         Expected.Add(Path, Hash);
     }

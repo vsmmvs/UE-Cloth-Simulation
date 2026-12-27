@@ -48,6 +48,12 @@ void UUCSLOD0Instance::EnqueueWork(const FEnqueueWorkDesc& Desc)
             Fallback.ExecuteIfBound();
             return;
         }
+        if (Data->Positions.IsEmpty() ||
+            FSkeletalMeshDeformerHelpers::GetIndexOfFirstAvailableSection(Object, LOD) == INDEX_NONE)
+        {
+            Fallback.ExecuteIfBound();
+            return;
+        }
         FRDGBuilder Graph(RHICmdList);
         FRDGExternalAccessQueue External;
         auto* Position = FSkeletalMeshDeformerHelpers::AllocateVertexFactoryPositionBuffer(Graph, External, Object, LOD, TEXT("UCS.Positions"));

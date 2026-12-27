@@ -52,6 +52,7 @@ void UUCSBoneMutualExtension::HandlePreProcessAnimationNodes(TArrayView<UAnimGra
         if (!Bone->Node.bEnableMutualCollision) continue;
         for (const auto& Target : Bone->Node.MutualCollision.ClothNodes)
         {
+            if (!Target.NodeId.IsValid()) continue; // Cleared picker row.
             auto* Found=ById.FindRef(Target.NodeId);
             if (!Found || Found==Bone)
             {

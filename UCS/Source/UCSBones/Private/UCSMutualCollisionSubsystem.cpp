@@ -2,6 +2,7 @@
 
 #include "UCSMutualCollisionSubsystem.h"
 #include "AnimNode_UCSBones.h"
+#include "AnimNode_UCSJointBones.h"
 #include "Animation/AnimClassInterface.h"
 #include "Animation/AnimInstance.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -47,7 +48,8 @@ struct UUCSMutualCollisionSubsystem::FPreparedGarment
     bool IsCurrent() const
     {
         const auto* Slot=Component.Get();
-        return Slot && Slot->IsRegistered() && Slot->RequestId==Request && Player.IsValid() &&
+        return Slot && Slot->IsRegistered() && Slot->IsActive() && Slot->IsComponentTickEnabled() &&
+            Slot->TargetRig.IsValid() && Slot->RequestId==Request && Player.IsValid() &&
             Slot->Player.Get()==Player.Get() && Player->OwnsTarget();
     }
 };
@@ -64,6 +66,7 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
     TArray<uint8> Fixed, Paint;
     TArray<FIntPoint> Edges;
     TArray<float> Depth, Friction;
+    TArray<TArray<float>> BindClearance;
     TArray<FVector> OldPositions, LastRender, PredictedWorld;
     TArray<FVector3f> ContactPositions, ContactOld, Predicted;
 
@@ -109,6 +112,9 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
 
         UCSMesh::FContactTeamInput Input;
         Input.Position = ContactPositions;
+        Input.bBoneClothSurface = !Frame.bSpring;
+        Input.BindClearanceCm = BindClearance;
+        Input.BindScale = float(Frame.Scale);
         Input.PhysicalPosition = ContactOld;
         Input.Fixed = Fixed;
         Input.PaintAttributes = Paint;
@@ -128,6 +134,7 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
 
         const bool bBody = !(bDisplay ? Frame.FrameShapes : Frame.Shapes).IsEmpty();
         const bool bCrossChain = !bDisplay && Node.MaxCrossChainDistance > 0 && !Node.Links.IsEmpty();
+        Frame.ProjectionRegions.Reset();
         if (Frame.bSpring || bBody || bCrossChain)
             Input.ProjectStaticSurface = [this, &Node, &SolverOrigin, bDisplay](TArrayView<FVector3f> Points, TBitArray<>& Dirty)
             {
@@ -151,15 +158,13 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
                         [&](int32 Index) -> const FVector& { return PositionAt(Index); },
                         [&](int32 Index, const FVector& Delta)
                         {
-                            if (bDisplay) Frame.Display[Index] += Delta * Frame.DisplayWeight;
+                            if (bDisplay) Frame.Display[Index] += Delta;
                             else
                             {
                                 auto& Particle = Node.Particles[Index];
                                 Particle.Position += Delta;
-                                Particle.Previous += Delta;
-                                Particle.StepStart += Delta;
                             }
-                        }, true);
+                        }, &Frame.ProjectionRegions);
                 }
                 for (int32 Index = 0; Index < Points.Num(); ++Index)
                     if (!Fixed[Index])
@@ -180,7 +185,15 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
         {
             const FVector Delta = FromSolverDelta(ContactPositions[Index] - Predicted[Index], SolverOrigin);
             FVector& Position = bDisplay ? Frame.Display[Index] : Node.Particles[Index].Position;
-            Position = PredictedWorld[Index] + Delta;
+            Position = PredictedWorld[Index] + ((bDisplay && !Frame.bSpring) ? Frame.DisplayWeight * Delta : Delta);
+            if (!bDisplay && !Frame.bSpring && !Delta.IsNearlyZero(1.e-8))
+            {
+                auto& P = Node.Particles[Index];
+                const FVector Travel = PredictedWorld[Index] - P.Previous;
+                const double Absorbed = FMath::Clamp(-Travel.Dot(Delta) / Delta.SquaredLength(), 0., 1.);
+                P.Previous += Delta * (1.-Absorbed);
+                P.StepStart += Delta;
+            }
             bMoved |= !Delta.IsNearlyZero(1.e-8);
         }
         if (bMoved && Frame.bSpring) Node.ReconcileMutualSpring(Frame, bDisplay);
@@ -780,6 +793,24 @@ bool UUCSMutualCollisionSubsystem::AdvanceGroup(FActorSlots& ActorSlots, TArrayV
         if (Bone.Frame.PrevFrame == 0.f) State.LastRender.Reset();
         Bone.LastRender = State.LastRender;
         Node.BuildMutualContactTopology(Bone.Edges, Bone.Fixed, Bone.Paint, Bone.Depth);
+    }
+
+    // A hybrid group can reorder the members of a compiled bone group.
+    // Restore only limits for pairs which belong to that same owner.
+    for (const auto* Node : Nodes)
+    {
+        const auto* Joint=Node->MutualRuntime.Get();
+        if (!Joint || !Joint->LastError.IsEmpty()) continue;
+        for (const auto Pair : Joint->Pairs)
+        {
+            const int32 A=Nodes.IndexOfByKey(Joint->Runtime[Pair.X].ExternalNode);
+            const int32 B=Nodes.IndexOfByKey(Joint->Runtime[Pair.Y].ExternalNode);
+            if (A==INDEX_NONE || B==INDEX_NONE) continue;
+            Bones[A]->BindClearance.SetNum(Members.Num()+Bones.Num());
+            Bones[B]->BindClearance.SetNum(Members.Num()+Bones.Num());
+            Bones[A]->BindClearance[Members.Num()+B]=Joint->Runtime[Pair.X].BindClearance[Pair.Y];
+            Bones[B]->BindClearance[Members.Num()+A]=Joint->Runtime[Pair.Y].BindClearance[Pair.X];
+        }
     }
 
     if (Steps)

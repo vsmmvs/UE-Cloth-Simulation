@@ -2,15 +2,25 @@
   <a href="README.md">简体中文</a> | <strong>English</strong>
 </p>
 
-# UE Cloth Simulation (UCS) — v1.3.1
+# UE Cloth Simulation (UCS) — v1.3.3
 
 ![UE Cloth Simulation Cover](Docs/Media/00_Fab_ListingCover_UCS_1920x1080.png)
 
-**UE Cloth Simulation (UCS)** is an open-source, native C++ cloth physics plugin for **Unreal Engine 5.8 (Windows x64)** providing **Bone Cloth**, **Bone Spring**, **Full Two-Way Mutual Collision (Bone ↔ Bone, Mesh ↔ Mesh, Bone/Spring ↔ Mesh)**, **Skeletal Mesh Cloth**, and the new **v1.3.1 Offline Bone Cloth & Bone Spring Animation Baker (0 ms runtime physics cost)** with zero external third-party runtime dependencies.
+**UE Cloth Simulation (UCS)** is an open-source, native C++ cloth physics plugin for **Unreal Engine 5.8 (Windows x64)** providing **Bone Cloth**, **Bone Spring**, **Full Two-Way Mutual Collision (Bone ↔ Bone, Mesh ↔ Mesh, Bone/Spring ↔ Mesh)**, **Skeletal Mesh Cloth**, and the **v1.3.1 Offline Bone Cloth & Bone Spring Animation Baker (0 ms runtime physics cost)** with zero external third-party runtime dependencies.
 
-[Chinese User Guide (v1.3.1, includes Baking Tutorial)](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [Report an Issue / Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
+[Chinese User Guide (v1.3.3, includes Baking Tutorial)](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [Report an Issue / Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
 
 ---
+
+## Changes in v1.3.3
+
+Bone cloth now batches bounds tests and contact activation and indexes small surface pairs directly. Body collision reuses conservative bounds within one solve and checks again when endpoints leave the region. Existing thickness, substep and convergence settings apply. Rebuild both runtime and editor modules together.
+
+## Changes in v1.3.2
+
+- Bound bone cloth contact distances using local reference clearance and allow more room near free ends. Fix near-pin amplification, missed substep contacts and visible displacement at zero blend weight.
+- Validate prebuilt mesh constraints, reseed equipment colliders after reset and synchronize substep sampling.
+- Check bake inputs, retain node identifiers in the temporary Blueprint and check track and package writes. Bake to a copy and inspect the compressed pose first.
 
 ## What's New in v1.3.1: Offline Bone Cloth & Bone Spring Baking
 
@@ -50,22 +60,22 @@
 
 ## Installation (Source Build)
 
-This repository distributes **v1.3.1 pure C++ source** (no `Binaries/`), compatible with **Official Epic Launcher UE 5.8** as well as **custom source builds of UE 5.8** (such as MooaToon 5.8). Requires Visual Studio 2022 with the C++ Game Development workload.
+This repository distributes **v1.3.3 pure C++ source** (no `Binaries/`), compatible with **Official Epic Launcher UE 5.8** as well as **custom source builds of UE 5.8** (such as MooaToon 5.8). Requires Visual Studio 2022 with the C++ Game Development workload.
 
 > **Important**: Copy `UCS/` into **`<YourProject>/Plugins/UCS/`** — **do NOT place pure source directly into `Engine/Plugins/`**, as Unreal Engine refuses to auto-compile engine-directory plugins at startup (`Engine modules cannot be compiled at runtime`).
 
 1. Clone or download this repository and copy the **`UCS/`** folder into **`<YourProject>/Plugins/UCS/`** (verify path `<YourProject>/Plugins/UCS/UCS.uplugin`).
 2. If your project is Blueprint-only, add a single empty C++ class from the editor first to convert it to a C++ project, then close the editor.
 3. Open your `.uproject` and click **Yes** when prompted to compile `UCSBones` and `UCSBonesEditor` (or generate VS project files and build from your IDE).
-4. Open **Edit → Plugins** and ensure **UE Cloth Simulation (UCS) v1.3.1** is enabled.
+4. Open **Edit → Plugins** and ensure **UE Cloth Simulation (UCS) v1.3.3** is enabled.
 
-For full documentation, see [Chinese User Guide (v1.3.1)](Docs/UCS_User_Guide_CN.md) or [English User Guide](Docs/UCS_User_Guide_EN.md).
+For full documentation, see [Chinese User Guide (v1.3.3)](Docs/UCS_User_Guide_CN.md) or [English User Guide](Docs/UCS_User_Guide_EN.md).
 
 ---
 
 ## Technical Overview
 
-- **Version**: `v1.3.1` (Chinese localized editor UI & baking workflow)
+- **Version**: `v1.3.3` (Chinese localized editor UI & baking workflow)
 - **Code Modules**: `UCSBones` (Runtime), `UCSBonesEditor` (UncookedOnly / Editor)
 - **Supported Engine**: Official Unreal Engine 5.8 (Windows x64) and compatible UE 5.8 source builds
 - **Verified Targets**: Official UE 5.8.4 `RunUAT BuildPlugin` — Win64 Editor Development, Game Development, and Game Shipping (0 errors)

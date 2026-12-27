@@ -243,6 +243,9 @@ FString UUCSMeshPrebuild::PaintSourceSurface(const FString& Revision, const TArr
     if (!Error.IsEmpty()) return Error;
     // A brush stamp and the solver must agree at vertices duplicated across a UV seam.
     const auto& Positions = GetLOD0(Mesh)->StaticVertexBuffers.PositionVertexBuffer;
+    if (NativeVertices.Num()!=After.Num()) return TEXT("绘制来源已变化，请刷新");
+    for (int32 Id : NativeVertices)
+        if (uint32(Id)>=Positions.GetNumVertices()) return TEXT("源顶点编号失效");
     TMap<FVector3f, uint8> Edits;
     for (int I=0; I<After.Num(); ++I)
         if (Before[I] != After[I]) Edits.Add(Positions.VertexPosition(NativeVertices[I]), After[I]);

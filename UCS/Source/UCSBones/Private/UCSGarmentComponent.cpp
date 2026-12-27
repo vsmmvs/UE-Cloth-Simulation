@@ -212,7 +212,10 @@ bool UUCSGarmentComponent::PrepareGarmentTick(float Delta)
     if (!Player->OwnsTarget() || !FMath::IsFinite(Delta))
     { Fail(TEXT("Garment target or frame delta unavailable"), false); return false; }
     CommitControls();
-    if (FrameRequest != RequestId || !Player) return false;
+    // OnParametersChanged may deactivate the garment or destroy its target.
+    if (FrameRequest != RequestId || !Player || !IsActive() || !IsRegistered()) return false;
+    if (!TargetRig.IsValid() || !Player->OwnsTarget())
+    { Fail(TEXT("Garment target changed during parameter update"), false); return false; }
     if (UpdateCulling(Delta)) return false;
     return true;
 }
@@ -224,7 +227,8 @@ void UUCSGarmentComponent::TickIndependent(float Delta)
     const int64 FrameRequest=RequestId;
     const int32 Steps=Player->ConsumeGarmentSteps(double(Delta)*AppliedControls.TimeScale);
     if (Steps) OnBeforeSimulation.Broadcast(ActiveGarment,FrameRequest,Steps);
-    if (FrameRequest==RequestId && Player) CompleteGarmentTick(FrameRequest,Steps,Advance(Steps));
+    if (FrameRequest==RequestId && Player && IsRegistered() && IsActive() && IsComponentTickEnabled())
+        CompleteGarmentTick(FrameRequest,Steps,TargetRig.IsValid() && Player->OwnsTarget() && Advance(Steps));
 }
 
 void UUCSGarmentComponent::CompleteGarmentTick(int64 FrameRequest,int32 Steps,bool bAdvanced)
@@ -465,23 +469,14 @@ bool UUCSGarmentComponent::AdvancePresentation(int32 Steps,TConstArrayView<FTran
     }
 
     const int64 End=SimulationSteps+Steps;
-    const TArray<FTransform3f> StartColliders=Player->Simulation.GetColliderFrame();
-    TArray<FTransform3f> SampleColliders;
+    UUCSNativeMeshPlayer::FGarmentSampleFrame Samples;
     bool bSubmitted=false;
     for (int64 Cursor=SimulationSteps; Cursor<=End; ++Cursor)
     {
         if (Cursor!=SimulationSteps)
         {
-            TConstArrayView<FTransform3f> StepPoses=Poses;
-            if (Cursor<End && StartColliders.Num()==Poses.Num())
-            {
-                SampleColliders.SetNumUninitialized(Poses.Num());
-                const float Alpha=float(Cursor-SimulationSteps)/Steps;
-                for (int32 Index=0; Index<Poses.Num(); ++Index)
-                    SampleColliders[Index].Blend(StartColliders[Index],Poses[Index],Alpha);
-                StepPoses=SampleColliders;
-            }
-            Player->StepGarment(1,StepPoses);
+            if (Cursor==SimulationSteps+1) Player->BeginGarmentSamples(Samples);
+            Player->StepGarmentSample(Samples, int32(Cursor-SimulationSteps), Steps, Poses);
         }
         if (!PresentGarmentSample(Cursor,End,bSubmitted)) return false;
     }
@@ -641,6 +636,9 @@ void UUCSGarmentComponent::CommitControls()
     }
     if (bResetQueued)
     {
+        InvalidateMutualContacts();
+        // Force the first sample to seed collider history even for unchanged equipment.
+        PreviousProviders.Add(FGuid());
         Player->ResetGarment();
         SimulationSteps = 0;
         PresentedSample = -1;

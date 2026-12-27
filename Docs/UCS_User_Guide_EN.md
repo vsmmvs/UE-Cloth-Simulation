@@ -1,4 +1,4 @@
-# UE Cloth Simulation (UCS) — User Guide
+# UE Cloth Simulation (UCS) — User Guide (v1.3.3)
 
 UE Cloth Simulation (UCS) provides real-time **Bone Cloth**, **Bone Spring**, **Mutual Bone-Chain Collision**, and **Skeletal Mesh Cloth** authoring and simulation for Unreal Engine 5.8 (Windows x64).
 
@@ -7,6 +7,14 @@ UE Cloth Simulation (UCS) provides real-time **Bone Cloth**, **Bone Spring**, **
 - Both bone cloth and mesh cloth can run simultaneously on the same character.
 
 ---
+
+## Notes for v1.3.3
+
+Bone cloth now batches bounds tests and contact activation and indexes small surface pairs directly. Body collision reuses conservative bounds within one solve and checks again when endpoints leave the region. Existing thickness, substep and convergence settings apply. Rebuild both runtime and editor modules together.
+
+## Notes for v1.3.2
+
+Bone cloth thickness is a per-side radius. Local bind clearance limits the combined target with extra room near free ends. Inspect the skinned mesh in motion because small radii can still allow intersections. Bake a full copy first. Changing sample rate in overwrite mode resamples all bone tracks. Check the compressed result separately.
 
 ## 1. Installation & Setup
 

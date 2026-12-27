@@ -131,6 +131,7 @@ bool UUCSNativeMeshPlayer::UploadSurface(float Yaw,bool bAllSkirtVertices,bool b
         Rig->UpdateLODStatus();
     }
     const int32 LOD = Rig->GetPredictedLODLevel();
+    if (!IsValid(SourceMesh) || !SourceMesh->GetResourceForRendering()) return false;
     auto& AllLODs = SourceMesh->GetResourceForRendering()->LODRenderData;
     const auto* LowerMap = LODMappings.Find(LOD);
     if (!AllLODs.IsValidIndex(LOD) || (LOD > 0 && (!LowerMap || !AnimatedBody.IsEmpty())))
@@ -204,6 +205,7 @@ bool UUCSNativeMeshPlayer::UploadSurface(float Yaw,bool bAllSkirtVertices,bool b
     };
     int32 Row = 0, SectionIndex = 0;
     const auto& Mapping = CachedGarment ? CachedGarment->Build->Mapping : SourceIndex;
+    if (LOD == 0 && Frame->Positions.Num() != Mapping.Num()) return false;
     for (int32 I = 0; I < Frame->Positions.Num(); ++I)
     {
         int32 S = LOD == 0 ? Mapping[I] : INDEX_NONE;
@@ -424,6 +426,8 @@ bool FUCSGarmentBuild::Prepare(TArray<uint8>& Encoded, int64 Offset, bool bSourc
     Reader << Mapping << Surface << Normals;
     if (Reader.IsError() || Surface.IsEmpty() || Normals.Num() != Surface.Num() || Mapping.Num() != RenderVertices)
         return false;
+    for (int32 I=0; I<Surface.Num(); ++I)
+        if (Surface[I].ContainsNaN() || Normals[I].ContainsNaN()) return false;
     for (int32 Index : Mapping)
         if (Index != INDEX_NONE && !Surface.IsValidIndex(Index)) return false;
     if (bSource)
@@ -791,6 +795,7 @@ void UUCSNativeMeshPlayer::BindProxySkin()
                     Nearest = I;
                 }
             }
+        if (!Vertices.IsValidIndex(Nearest)) { ProxySkinVertices.Reset(); return; }
         ProxySkinVertices.Add(Vertices[Nearest]);
     }
 }
@@ -798,7 +803,9 @@ void UUCSNativeMeshPlayer::BindProxySkin()
 bool UUCSNativeMeshPlayer::SampleProxySkin()
 {
     const auto* Skin = Rig->GetSkinWeightBuffer(0);
-    if (ProxySkinVertices.IsEmpty() || !Skin || !Skin->GetDataVertexBuffer()->GetWeightData() ||
+    if (!IsValid(SourceMesh) || !SourceMesh->GetResourceForRendering() ||
+        SourceMesh->GetResourceForRendering()->LODRenderData.IsEmpty()) return false;
+    if (ProxySkinVertices.IsEmpty() || !Skin || !Skin->GetDataVertexBuffer() || !Skin->GetDataVertexBuffer()->GetWeightData() ||
         (Skin->GetVariableBonesPerVertex() && !Skin->GetLookupVertexBuffer()->GetLookupData())) return false;
     TArray<FMatrix44f> Matrices;
     Rig->GetCurrentRefToLocalMatrices(Matrices, 0);
@@ -809,7 +816,10 @@ bool UUCSNativeMeshPlayer::SampleProxySkin()
     for (int32 I = 0; I < ProxySkinVertices.Num(); ++I)
     {
         const FIntPoint Source = ProxySkinVertices[I];
-        const auto& Bones = LOD.RenderSections[Source.Y].BoneMap;
+        if (!LOD.RenderSections.IsValidIndex(Source.Y) || uint32(Source.X) >= Skin->GetNumVertices()) return false;
+        const auto& Section = LOD.RenderSections[Source.Y];
+        if (uint32(Source.X) - Section.BaseVertexIndex >= Section.NumVertices) return false;
+        const auto& Bones = Section.BoneMap;
         uint32 Offset, Count;
         Skin->GetVertexInfluenceOffsetCount(Source.X, Offset, Count);
         FVector3f P(0);
@@ -844,12 +854,26 @@ void UUCSNativeMeshPlayer::BeginGarmentSamples(FGarmentSampleFrame& Frame)
     Frame.Yaw=(GarmentOrigin.GetRotation().Inverse()*Current.GetRotation()).Rotator().Yaw;
     Frame.Translation=FVector3f(GarmentOrigin.InverseTransformPosition(Current.GetLocation()));
     Frame.StartColliders=Simulation.GetColliderFrame();
+    Frame.StartTranslation=LastSimTranslation;
+    Frame.StartYaw=LastSimYaw;
+    // An actual teleport must reach BeginStepFrame as one jump, not several small movements.
+    const auto& S=Simulation.GetSettings();
+    const float Residual=1.f-S.AnchorFollow;
+    if (!Simulation.GetCompletedSteps() || (S.TeleportMode &&
+        ((Frame.Translation-LastSimTranslation).Size()*Residual >= S.TeleportDistance ||
+         FMath::Abs(FMath::FindDeltaAngleDegrees(LastSimYaw,Frame.Yaw))*Residual >= S.TeleportRotation)))
+    {
+        Frame.StartTranslation=Frame.Translation;
+        Frame.StartYaw=Frame.Yaw;
+    }
 }
 
-UCSMesh::FSurfaceSimulation::FStepFrame UUCSNativeMeshPlayer::BeginGarmentSample(FGarmentSampleFrame& Frame,
-    int32 Sample,int32 Count,TConstArrayView<FTransform3f> ColliderPoses)
+TConstArrayView<FVector3f> UUCSNativeMeshPlayer::SampleGarmentInputs(FGarmentSampleFrame& Frame,
+    int32 Sample,int32 Count,TConstArrayView<FTransform3f>& ColliderPoses)
 {
     const float Alpha=float(Sample)/Count;
+    Frame.SampleTranslation=Sample==Count ? Frame.Translation : FMath::Lerp(Frame.StartTranslation,Frame.Translation,Alpha);
+    Frame.SampleYaw=Sample==Count ? Frame.Yaw : Frame.StartYaw+FMath::FindDeltaAngleDegrees(Frame.StartYaw,Frame.Yaw)*Alpha;
     TConstArrayView<FVector3f> Targets=SkinPositions;
     if (Sample<Count && !PreviousSkinPositions.IsEmpty())
     {
@@ -865,57 +889,40 @@ UCSMesh::FSurfaceSimulation::FStepFrame UUCSNativeMeshPlayer::BeginGarmentSample
             Frame.InterpolatedColliders[Index].Blend(Frame.StartColliders[Index],ColliderPoses[Index],Alpha);
         ColliderPoses=Frame.InterpolatedColliders;
     }
-    return Simulation.BeginStepFrame(Frame.Yaw,ColliderPoses,Frame.Translation,0.f,0.f,Targets,true);
+    return Targets;
+}
+
+UCSMesh::FSurfaceSimulation::FStepFrame UUCSNativeMeshPlayer::BeginGarmentSample(FGarmentSampleFrame& Frame,
+    int32 Sample,int32 Count,TConstArrayView<FTransform3f> ColliderPoses)
+{
+    const auto Targets=SampleGarmentInputs(Frame,Sample,Count,ColliderPoses);
+    return Simulation.BeginStepFrame(Frame.SampleYaw,ColliderPoses,Frame.SampleTranslation,0.f,0.f,Targets,true);
 }
 
 void UUCSNativeMeshPlayer::FinishGarmentSample(const UCSMesh::FSurfaceSimulation::FStepFrame& StepFrame,
     const FGarmentSampleFrame& Frame)
 {
     Simulation.FinalizeDisplayPose(StepFrame);
-    LastSimYaw=Frame.Yaw;
-    LastSimTranslation=Frame.Translation;
+    LastSimYaw=Frame.SampleYaw;
+    LastSimTranslation=Frame.SampleTranslation;
+}
+
+void UUCSNativeMeshPlayer::StepGarmentSample(FGarmentSampleFrame& Frame, int32 Sample, int32 Count,
+    TConstArrayView<FTransform3f> ColliderPoses)
+{
+    const auto Targets=SampleGarmentInputs(Frame,Sample,Count,ColliderPoses);
+    Simulation.Step(Frame.SampleYaw,nullptr,ColliderPoses,Frame.SampleTranslation,0.f,0.f,Targets,true);
+    LastSimYaw=Frame.SampleYaw;
+    LastSimTranslation=Frame.SampleTranslation;
 }
 
 void UUCSNativeMeshPlayer::StepGarment(int32 Steps, TConstArrayView<FTransform3f> ColliderPoses)
 {
-    if (!Steps) return;
+    if (Steps<=0) return;
     UCSMesh::FContactUpdateScope ContactUpdate(Simulation);
-    if (!SampleProxySkin())
-    {
-        SkinPositions.Reset();
-        PreviousSkinPositions.Reset();
-        GarmentMappingPoses.Reset();
-    }
-    const FTransform Current = Rig->GetComponentTransform();
-    const float Yaw = (GarmentOrigin.GetRotation().Inverse() * Current.GetRotation()).Rotator().Yaw;
-    const FVector3f Translation(GarmentOrigin.InverseTransformPosition(Current.GetLocation()));
-    TArray<FVector3f> Interpolated;
-    const TArray<FTransform3f> StartColliders=Simulation.GetColliderFrame();
-    TArray<FTransform3f> InterpolatedColliders;
-    for (int32 I = 0; I < Steps; ++I)
-    {
-        TConstArrayView<FVector3f> Targets = SkinPositions;
-        if (I + 1 < Steps && !PreviousSkinPositions.IsEmpty())
-        {
-            Interpolated.SetNumUninitialized(SkinPositions.Num());
-            const float Alpha = float(I + 1) / Steps;
-            for (int32 J = 0; J < SkinPositions.Num(); ++J)
-                Interpolated[J] = FMath::Lerp(PreviousSkinPositions[J], SkinPositions[J], Alpha);
-            Targets = Interpolated;
-        }
-        TConstArrayView<FTransform3f> StepColliders=ColliderPoses;
-        if (I+1<Steps && StartColliders.Num()==ColliderPoses.Num())
-        {
-            InterpolatedColliders.SetNumUninitialized(ColliderPoses.Num());
-            const float Alpha=float(I+1)/Steps;
-            for (int32 J=0; J<ColliderPoses.Num(); ++J)
-                InterpolatedColliders[J].Blend(StartColliders[J],ColliderPoses[J],Alpha);
-            StepColliders=InterpolatedColliders;
-        }
-        Simulation.Step(Yaw, nullptr, StepColliders, Translation, 0.f, 0.f, Targets, true);
-        LastSimYaw = Yaw;
-        LastSimTranslation = Translation;
-    }
+    FGarmentSampleFrame Frame;
+    BeginGarmentSamples(Frame);
+    for (int32 I=1; I<=Steps; ++I) StepGarmentSample(Frame,I,Steps,ColliderPoses);
 }
 
 bool UUCSNativeMeshPlayer::PresentGarment(bool bPauseWriteback)

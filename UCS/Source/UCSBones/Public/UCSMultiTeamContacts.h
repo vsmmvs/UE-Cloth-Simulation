@@ -28,6 +28,9 @@ struct FContactTeamInput
     TConstArrayView<FIntVector> Triangles;
     // Radius samples in local metres along normalized cloth depth.
     float Thickness[16]{};
+    TConstArrayView<TArray<float>> BindClearanceCm;
+    float BindScale = 1.f;
+    bool bBoneClothSurface = false;
     float ClothMass = 0.f;
     bool bRecoverInitialOverlaps = false;
     bool bRefreshEdgeParameters = false;
@@ -60,7 +63,7 @@ private:
     {
         FIntVector Id;
         FBox3f Bounds;
-        float Thickness;
+        float Thickness, Clearance;
         uint8 VertexCount;
         bool bValid;
     };
@@ -71,6 +74,13 @@ private:
         bool bCentreIndexed = false;
         TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> Cells;
         TArray<int32> Oversized;
+        struct FBoundsBlock
+        {
+            float Min[3][4], Max[3][4];
+            uint32 Valid;
+        };
+        TArray<FBoundsBlock> Blocks;
+        int32 FirstIndex = 0;
         FIntVector Cell(FVector3f Point) const;
         void Update(int32 Index, const FBox3f& OldBounds, const FBox3f& NewBounds);
         template<typename F> void Visit(const FBox3f& Bounds, F&& Visitor) const;
@@ -85,6 +95,8 @@ private:
         TArray<int32> DirtyPrimitives;
         TBitArray<> DirtyPrimitivesMask;
         TArray<int32> Partners;
+        TArray<int32> PairBase;
+        bool bUniquePrimitives = false;
         TArray<int32> EdgeOrder, EdgeRank;
         TArray<uint64> QueryStamps;
         TArray<FVector3f> WorkspacePositionsCm;
@@ -102,8 +114,8 @@ private:
         bool operator==(const FCandidateKey& Other) const { return Id==Other.Id && bTriangle==Other.bTriangle; }
         friend uint32 GetTypeHash(const FCandidateKey& Key)
         {
-            return HashCombine(HashCombine(GetTypeHash(Key.Id.X),GetTypeHash(Key.Id.Y)),
-                HashCombine(HashCombine(GetTypeHash(Key.Id.Z),GetTypeHash(Key.Id.W)),GetTypeHash(Key.bTriangle)));
+            return HashCombineFast(HashCombineFast(GetTypeHash(Key.Id.X),GetTypeHash(Key.Id.Y)),
+                HashCombineFast(HashCombineFast(GetTypeHash(Key.Id.Z),GetTypeHash(Key.Id.W)),GetTypeHash(Key.bTriangle)));
         }
     };
 
@@ -114,14 +126,19 @@ private:
         FVector3f RecoveryNormal;
         bool bRecover, bRefresh;
         int32 RecoverySign, FaceIndex;
+        bool bClothPair;
     };
 
     struct FContact
     {
-        int32 CandidateIndex;
-        int32 RejectedAt;
-        FVector4f Weight;
+        // Snapshot immutable contact data once. A relaxation pass streams this
+        // array without chasing indices into the larger dormant candidate set.
+        FIntVector4 Id;
         FVector3f Normal;
+        float Thickness;
+        float SideOrU, W;
+        int32 FaceIndex, RejectedAt;
+        bool bRefresh, bClothPair;
     };
 
     struct FIntersection
@@ -134,12 +151,17 @@ private:
     void Build(TConstArrayView<FContactTeamInput> Teams);
     void Detect(int32 TeamIndex, int32 PrimitiveIndex, int32 PartnerIndex, bool bSupplement);
     void TestContact(int32 FirstTeam, int32 FirstIndex, int32 SecondTeam, int32 SecondIndex, bool bSupplement);
-    bool Activate(FCandidate& Candidate, int32 CandidateIndex, bool bSupplement);
+    bool Activate(FCandidate& Candidate, bool bSupplement);
+    bool ActivateInto(FCandidate& Candidate, bool bSupplement, TArray<FContact>& Output,
+        int32& PointFaces, bool& bRecovered) const;
+    void ActivateRange(int32 First);
     void UpdateDirtyPrimitives();
     void MarkGridDirty(FTeam& Team, int32 Particle);
     float Relax();
     FBox3f BoundsFor(const FPrimitive& Primitive) const;
 
+    // Scoped to Solve; TestContact can also run in supplemental grid passes.
+    TConstArrayView<FContactTeamInput> ActiveInputs;
     TArray<FTeam> TeamState;
     TArray<FIntPoint> Pairs, NormalizedPairs;
     TArray<FVector3f> Now, Old, Predicted, PlaneNormals, GridSnapshotNow, GridSnapshotOld, FaceNormals;
@@ -158,11 +180,23 @@ private:
     int32 RelaxRevision = 0, NumPointFaceContacts = 0;
     TArray<FCandidate> Candidates;
     TMap<FCandidateKey, int32> KnownCandidates;
+    TArray<int32> CandidateSlots;
     TArray<FContact> Contacts;
-    TBitArray<> ActiveCandidates, IntersectionFlags;
+    // A byte per candidate allows workers to publish disjoint ranges safely.
+    TArray<uint8> ActiveCandidates;
+    TBitArray<> IntersectionFlags;
+    struct FActivationShard
+    {
+        TArray<FContact> Output;
+        int32 PointFaces = 0;
+        bool bRecovered = false;
+    };
+    TArray<FActivationShard> ActivationShards;
+    int32 FreshCandidates = 0;
     TArray<FIntersection> PriorIntersections, CurrentIntersections;
     int64 Frame = 0;
     uint64 QueryStamp = 0;
+    bool bBoneSurfaces = false;
     bool bBuilt = false, bSelfContact = false, bRecoveredOverlap = false;
     bool bRefreshGrid = false, bGridDirty = false, bFaceNormalsCurrent = false;
     bool bCentreIndexed = false;

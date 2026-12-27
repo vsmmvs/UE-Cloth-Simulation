@@ -13,6 +13,7 @@
 #include "IStructureDetailsView.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
+#include "Misc/MessageDialog.h"
 #include "UObject/StructOnScope.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
@@ -34,6 +35,12 @@ void OpenUCSBoneBakeWindow(const TArray<UAnimSequence*>& SourceSequences, UAnimB
 	if (GHasLastUCSBoneBakeSettings)
 	{
 		*EditSettings = GLastUCSBoneBakeSettings;
+		// Do not carry a destructive output mode or a different character into a new request.
+		EditSettings->TargetSequences.Reset();
+		EditSettings->PreviewMesh.Reset();
+		EditSettings->PhysicsAnimBlueprint.Reset();
+		if (EditSettings->OutputMode == EUCSBoneBakeOutputMode::OverwriteSource)
+			EditSettings->OutputMode = EUCSBoneBakeOutputMode::FullSequenceCopy;
 	}
 
 	if (!SourceSequences.IsEmpty())
@@ -119,7 +126,7 @@ void OpenUCSBoneBakeWindow(const TArray<UAnimSequence*>& SourceSequences, UAnimB
 		DetailsArgs, StructArgs, StructScope, FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧烘焙参数")));
 
 	TSharedRef<SWindow> Window = SNew(SWindow)
-		.Title(FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧离线烘焙 (v1.3.1)")))
+		.Title(FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧离线烘焙 (v1.3.3)")))
 		.ClientSize(FVector2D(660.f, 780.f))
 		.SupportsMinimize(false)
 		.SupportsMaximize(true);
@@ -193,6 +200,12 @@ void OpenUCSBoneBakeWindow(const TArray<UAnimSequence*>& SourceSequences, UAnimB
 							{
 								Seqs.AddUnique(S);
 							}
+							else
+							{
+								FNotificationInfo Warn(FText::FromString(TEXT("动画序列加载失败，请检查列表。未开始烘焙。")));
+								FSlateNotificationManager::Get().AddNotification(Warn);
+								return FReply::Handled();
+							}
 						}
 
 						if (Seqs.IsEmpty())
@@ -203,6 +216,10 @@ void OpenUCSBoneBakeWindow(const TArray<UAnimSequence*>& SourceSequences, UAnimB
 							return FReply::Handled();
 						}
 
+						if (CurrentSettings.OutputMode == EUCSBoneBakeOutputMode::OverwriteSource &&
+							FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(FString::Printf(
+								TEXT("将覆写 %d 个源动画。更改帧率将重采样全部骨骼轨道。确认继续？"), Seqs.Num()))) != EAppReturnType::Yes)
+							return FReply::Handled();
 						if (TSharedPtr<SWindow> Win = WeakWindow.Pin())
 						{
 							Win->RequestDestroyWindow();

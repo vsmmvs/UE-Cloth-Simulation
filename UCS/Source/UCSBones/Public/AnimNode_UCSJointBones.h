@@ -77,6 +77,7 @@ protected:
     virtual void EvaluateSkeletalControl_AnyThread(FComponentSpacePoseContext& Output, TArray<FBoneTransform>& Out) override;
 private:
     friend struct FAnimNode_UCSBones;
+    friend class UUCSMutualCollisionSubsystem;
     struct FGroupRuntime
     {
         FAnimNode_UCSBones Node;
@@ -88,6 +89,8 @@ private:
         TArray<FIntPoint> ContactEdges;
         TArray<uint8> ContactFixed, ContactPaint;
         TArray<float> ContactDepth, ContactFriction;
+        // Per primitive reference clearance in cm. Only used by paired cloth surfaces.
+        TArray<TArray<float>> BindClearance;
 #if WITH_EDITOR
         TArray<FVector> AnimatedTargets;
         TArray<FUCSContactShape> RenderShapes;
