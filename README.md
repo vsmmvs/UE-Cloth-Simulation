@@ -77,9 +77,8 @@ UE-Cloth-Simulation/
 │   │   ├── UCSBones/           # Runtime 模块（骨骼布料/弹簧/网格布料/互碰撞核心求解）
 │   │   └── UCSBonesEditor/     # UncookedOnly 模块（AnimGraph 节点、代理画笔、碰撞体工具、离线烘焙器）
 │   ├── Resources/              # 插件图标资源
-│   ├── Config/                 # FilterPlugin.ini
-│   └── Docs/                   # 随包中文使用手册
-├── Docs/                       # 中文手册、英文手册与展示图
+│   └── Config/                 # FilterPlugin.ini
+├── Docs/                       # 中文完整手册、英文手册与展示图（唯一文档源）
 ├── README.md                   # 简体中文主页
 └── README_EN.md                # English Homepage
 ```
