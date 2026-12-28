@@ -1,4 +1,4 @@
-# UE Cloth Simulation (UCS) — User Guide (v1.3.3)
+# UE Cloth Simulation (UCS) — User Guide (v1.3.8)
 
 UE Cloth Simulation (UCS) provides real-time **Bone Cloth**, **Bone Spring**, **Mutual Bone-Chain Collision**, and **Skeletal Mesh Cloth** authoring and simulation for Unreal Engine 5.8 (Windows x64).
 
@@ -7,6 +7,23 @@ UE Cloth Simulation (UCS) provides real-time **Bone Cloth**, **Bone Spring**, **
 - Both bone cloth and mesh cloth can run simultaneously on the same character.
 
 ---
+
+## Notes for v1.3.8
+
+- Rebuild both modules, then compile the Animation Blueprint. Existing node settings carry over.
+- For ribbons contacting a sheet, check the bind-pose clearance and both thickness curves. The segment solver reduces the target gap near pinned ends. Short chains may never reach the full gap.
+- With edge contacts enabled, triangulated bone cloth attempts to recover from extreme segment stretch and compression. If the pinned root itself enters a capsule, check the input pose, skin binding and collider placement.
+- For nonplanar surfaces using AutomaticProximity, severe triangle flattening accompanied by abrupt twist can trigger a brief orientation correction on non-root bones. Particle trajectories are unchanged.
+
+## Notes for v1.3.4
+
+Fixes a preview-only failure after recompiling an open Animation Blueprint. During EditorPreview initialization, UCS restores the generated pairing data from the new class defaults. The runtime path and authored node settings are unchanged.
+
+For bone cloth, direct pairs between a chain without faces and a triangulated surface now test segment interiors and use the reference pose to select the contact side. Existing surface pairs keep their previous solver. Rebuild both modules together.
+
+Compile the Animation Blueprint and select a node in its preview to see direct partners, including incoming references. A → B and B → C do not create A ↔ C. Add A or C to the other node’s list for that contact. The list shows compiled pairs. Yellow spheres show particle radii.
+
+A chain paired to a single sheet in a stack keeps the existing coupled response when the chain capsule clears the sheet at bind. Multiple linked sheets or an overlapping capsule use the segment solver. The side table is limited to 1 MiB per group and 32,768 triangles per sheet. Larger inputs fall back to the existing solver.
 
 ## Notes for v1.3.3
 

@@ -9,6 +9,9 @@
 #include "UCSBoneMutualSetup.h"
 #include "Animation/AnimClassInterface.h"
 #include "Animation/AnimInstance.h"
+#if WITH_EDITOR
+#include "Engine/World.h"
+#endif
 
 namespace
 {
@@ -125,9 +128,21 @@ double EdgeSeparation(const FUCSContactShape& Old,const FUCSContactShape& Shape,
         Normal=(OnEdge-OnCollider).GetSafeNormal(UE_SMALL_NUMBER,Normal);
     }
     const double Thickness=FMath::Lerp(RadiusA,RadiusB,S)+FMath::Lerp(Shape.Radius,Shape.EndRadius,T);
-    const double Depth=Thickness-(Shape.Type==EUCSColliderType::Sphere?(OnEdge-Shape.A).Dot(Normal):FVector::Dist(OnEdge,OnCollider));
+    double Depth=Thickness-(Shape.Type==EUCSColliderType::Sphere?(OnEdge-Shape.A).Dot(Normal):FVector::Dist(OnEdge,OnCollider));
     Push.Normal=Normal;
     if (Depth<=0.) return -Depth;
+    if (bMoveFirst!=bMoveSecond)
+    {
+        // A moving capsule can sweep through a fixed cloth anchor. The
+        // interpolated part of that overlap cannot be solved by the free end.
+        const FVector& Pin=bMoveFirst?B:A;
+        const double PinRadius=bMoveFirst?RadiusB:RadiusA;
+        const double PinT=Shape.Type==EUCSColliderType::Capsule?SegmentRatio(Shape.A,Shape.B,Pin):0.;
+        const double PinDepth=PinRadius+FMath::Lerp(Shape.Radius,Shape.EndRadius,PinT)
+            -FVector::Dist(Pin,FMath::Lerp(Shape.A,Shape.B,PinT));
+        Depth-=FMath::Max(0.,PinDepth)*(bMoveFirst?S:1.-S);
+        if (Depth<=0.) return -Depth;
+    }
     const double FirstWeight = bMoveFirst ? 1.-S : 0.;
     const double SecondWeight = bMoveSecond ? S : 0.;
     const double EffectiveMass = FMath::Square(FirstWeight) + FMath::Square(SecondWeight);
@@ -502,6 +517,35 @@ void FAnimNode_UCSBones::SolveClothLinks(TArrayView<const FVector> Targets,doubl
     DistancePass();
 }
 
+#if WITH_EDITOR
+void FAnimNode_UCSBones::OnInitializeAnimInstance(const FAnimInstanceProxy* Proxy, const UAnimInstance* Instance)
+{
+    FAnimNode_SkeletalControlBase::OnInitializeAnimInstance(Proxy,Instance);
+    const UWorld* World=Instance?Instance->GetWorld():nullptr;
+    if (!World || World->WorldType!=EWorldType::EditorPreview) return;
+
+    // Reinstancing can copy a null (or obsolete) setup into the running
+    // preview while retaining the old group index. Restore only the compiler
+    // output from the exact same property on the newly generated class.
+    // This runs on the game thread before any group owner caches its members.
+    UClass* Class=Instance->GetClass();
+    const auto* Interface=IAnimClassInterface::GetFromClass(Class);
+    const UObject* Defaults=Class->GetDefaultObject(false);
+    if (!Interface || !Defaults) return;
+    for (const FStructProperty* Property : Interface->GetAnimNodeProperties())
+    {
+        if (Property->Struct!=StaticStruct() ||
+            Property->ContainerPtrToValuePtr<FAnimNode_UCSBones>(Instance)!=this) continue;
+        const auto* Compiled=Property->ContainerPtrToValuePtr<FAnimNode_UCSBones>(Defaults);
+        CompiledNodeGuid=Compiled->CompiledNodeGuid;
+        CompiledMutual=Compiled->CompiledMutual;
+        CompiledMutualGroupIndex=Compiled->CompiledMutualGroupIndex;
+        MutualRuntime.Reset();
+        break;
+    }
+}
+#endif
+
 bool FAnimNode_UCSBones::IsMutualOwner() const
 {
     return CompiledMutual && CompiledMutualGroupIndex==CompiledMutual->MemberNodeIndices.Num()-1;
@@ -832,6 +876,53 @@ void FAnimNode_UCSBones::ProjectRemainingContacts(TArrayView<const FUCSContactSh
             });
         }
     };
+    // Contact projection runs after the ordinary link solve. During a fast
+    // sweep it may put neighbours on opposite sides of the same capsule.
+    // Repair excessive strain only, never constrain a link's swing angle.
+    auto RecoverStrain=[&]()
+    {
+        if (!bEdgeContacts || Faces.IsEmpty()) return;
+        constexpr double MaxStretch=1.55, MinLength=.5, PinStretch=1.60;
+        auto ProjectLink=[&](int32 I,int32 Parent,double MaxRatio,double MinRatio)
+        {
+            const FVector Rest=Particles[I].SimTarget-Particles[Parent].SimTarget;
+            const double R2=Rest.SizeSquared();
+            if (R2<=UE_SMALL_NUMBER) return false;
+            const FVector D=Position(I)-Position(Parent);
+            const double L2=D.SizeSquared();
+            if (L2<=MaxRatio*MaxRatio*R2 && L2>=MinRatio*MinRatio*R2) return false;
+            const double Target=FMath::Sqrt(R2)*(L2>R2?MaxRatio:MinRatio);
+            const FVector Error=D-D.GetSafeNormal(UE_SMALL_NUMBER,Rest.GetSafeNormal())*Target;
+            // All corrections use the caller's history handling. The joint
+            // solver reconstructs velocity only once from the final iterate.
+            if (Particles[Parent].Parent==INDEX_NONE) Correct(I,-Error);
+            else
+            {
+                Correct(Parent,.5*Error);
+                Correct(I,-.5*Error);
+            }
+            return true;
+        };
+        for (int32 Pass=0; Pass<2; ++Pass)
+        {
+            bool bChanged=false;
+            for (int32 I=Particles.Num()-1; I>=0; --I)
+            {
+                const int32 Parent=Particles[I].Parent;
+                if (Parent!=INDEX_NONE) bChanged|=ProjectLink(I,Parent,MaxStretch,MinLength);
+            }
+            if (!bChanged && !Pass) return;
+        }
+        // Restore point contact after redistributing strain. The first link
+        // may not reach the surface at all when its pin is inside the body.
+        ProjectPoints();
+        for (int32 I=0; I<Particles.Num(); ++I)
+        {
+            const int32 Parent=Particles[I].Parent;
+            if (Parent!=INDEX_NONE && Particles[Parent].Parent==INDEX_NONE)
+                ProjectLink(I,Parent,PinStretch,0.);
+        }
+    };
     auto CorrectEdge=[&](int32 Slot,int32 A,int32 B)
     {
         const bool bMoveA=Particles[A].Parent!=INDEX_NONE;
@@ -860,7 +951,11 @@ void FAnimNode_UCSBones::ProjectRemainingContacts(TArrayView<const FUCSContactSh
             for (int32 Index=0; Index<Links.Num(); ++Index)
                 CorrectEdge(2*Particles.Num()+Index,Links[Index].A,Links[Index].B);
         }
-        if (!Regions || Largest==0.) return;
+        if (!Regions || Largest==0.)
+        {
+            RecoverStrain();
+            return;
+        }
         if (Largest<=.0001*Scale) break;
     }
     // An edge can push its endpoint back inside a shape tested earlier.
@@ -871,6 +966,7 @@ void FAnimNode_UCSBones::ProjectRemainingContacts(TArrayView<const FUCSContactSh
         ProjectPoints();
         if (Largest<=.0001*Scale) break;
     }
+    RecoverStrain();
 }
 
 void FAnimNode_UCSBones::EvaluateSkeletalControl_AnyThread(FComponentSpacePoseContext& Output, TArray<FBoneTransform>& Out)
@@ -1014,6 +1110,7 @@ bool FAnimNode_UCSBones::PrepareSimulationSpace(FTransform World, FSimulationFra
 
 void FAnimNode_UCSBones::PrepareSimulationParticles(FSimulationFrame& Frame, const FVector& Motion, bool bRestart, float Dt)
 {
+    Frame.DisplayDt=Dt;
     if (bRestart)
     {
         for (int32 Index = 0; Index < Particles.Num(); ++Index)
@@ -1022,6 +1119,7 @@ void FAnimNode_UCSBones::PrepareSimulationParticles(FSimulationFrame& Frame, con
             const FTransform& Pose = Frame.Poses[Index];
             if (Particle.Root == Index)
                 Particle.InitialRotation = Particle.LastTargetRotation = Pose.GetRotation();
+            Particle.Surface = FSurfaceHistory{};
             Particle.ContactWeight = Particle.StaticFriction = 0.;
             Particle.ContactNormal = FVector::ZeroVector;
             Particle.Previous = Particle.Position = Particle.LastTarget = Particle.SimTarget =
@@ -1293,7 +1391,8 @@ void FAnimNode_UCSBones::AdvanceSimulationStep(FSimulationFrame& Frame)
                 {
                     const auto& Shape=Shapes[JShape];
                     FEdgePush Push;
-                    const double Gap=EdgeSeparation(PreviousShapes[JShape],Shape,Particles[I].Position,Particles[J].Position,RI,RJ,Push);
+                    const double Gap=EdgeSeparation(PreviousShapes[JShape],Shape,Particles[I].Position,
+                        Particles[J].Position,RI,RJ,Push,Particles[I].Parent!=INDEX_NONE,Particles[J].Parent!=INDEX_NONE);
                     if (Gap<=ContactRange && ContactRange>UE_SMALL_NUMBER)
                     {
                         Strength=FMath::Max(Strength,1.-FMath::Clamp(Gap/ContactRange,0.,1.));
@@ -1452,7 +1551,7 @@ void FAnimNode_UCSBones::BuildSimulationDisplay(FSimulationFrame& Frame)
 }
 
 void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame& Frame,
-    TArray<FTransform>& OutComponentSpaceTransforms) const
+    TArray<FTransform>& OutComponentSpaceTransforms)
 {
     OutComponentSpaceTransforms.Reset(Particles.Num());
     auto& World = Frame.World;
@@ -1471,11 +1570,34 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
             ChildSim[P.Parent] += (Display[I]-Display[P.Parent]);
         }
     }
-    struct FSurfaceFrame { FVector Normal=FVector::ZeroVector, Tangent=FVector::ZeroVector; double Area=0.; };
+    struct FSurfaceFrame
+    {
+        FVector Normal=FVector::ZeroVector, Tangent=FVector::ZeroVector;
+        double Area=0.;
+        bool bFast=false, bFastPatch=false, bThin=false, bCollapsed=false;
+    };
+    const double Dt=Frame.DisplayDt;
+    const bool bTrackSurface=Connection==EUCSChainConnection::AutomaticProximity &&
+        !Faces.IsEmpty() && DisplayWeight>0. && !Frame.bPlanar && Dt>=0. && Dt<.1;
     TArray<FSurfaceFrame,TInlineAllocator<64>> BindFrames,SimFrames;
     if(Faces.Num())
     {
         BindFrames.SetNum(Particles.Num()); SimFrames.SetNum(Particles.Num());
+        if (bTrackSurface && Dt>0.)
+        {
+            // An adjacent segment moving rapidly relative to its animated bone
+            // signals genuine bending (e.g. a collider lifting a fold).
+            const double MinDot=FMath::Cos(FMath::DegreesToRadians(FMath::Min(16.,600.*Dt)));
+            for (int32 I=0; I<Particles.Num(); ++I)
+            {
+                auto& P=Particles[I];
+                if (P.Parent==INDEX_NONE) continue;
+                const FVector Direction=Poses[I].GetRotation().UnrotateVector(
+                    (Display[I]-Display[P.Parent]).GetSafeNormal());
+                SimFrames[I].bFast=Direction.Dot(FVector(P.Surface.Direction))<MinDot;
+                P.Surface.Direction=FVector3f(Direction);
+            }
+        }
         for(const FIntVector& F:Faces)
         {
             const FVector2D UV1=SurfaceUV[F.Y]-SurfaceUV[F.X],UV2=SurfaceUV[F.Z]-SurfaceUV[F.X];
@@ -1496,8 +1618,13 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
             // both frames together; never constrain the motion of the bones.
             const double Confidence=Connection==EUCSChainConnection::AutomaticProximity ?
                 FMath::SmoothStep(0.,1.,Now.Area/FMath::Max(Rest.Area,UE_SMALL_NUMBER)) : 1.;
+            const bool bThin=Rest.Area>UE_SMALL_NUMBER && Now.Area<.30*Rest.Area;
+            const bool bFast=SimFrames[F.X].bFast || SimFrames[F.Y].bFast || SimFrames[F.Z].bFast;
             for(int32 I:{F.X,F.Y,F.Z})
             {
+                SimFrames[I].bFastPatch|=bFast;
+                SimFrames[I].bThin|=bThin;
+                SimFrames[I].bCollapsed|=bThin && Now.Area<.25*Rest.Area;
                 const double SignN=(BindFrames[I].Normal.Dot(Rest.Normal)<0)?-1.:1.;
                 const double SignT=(BindFrames[I].Tangent.Dot(Rest.Tangent)<0)?-1.:1.;
                 BindFrames[I].Normal+=Confidence*SignN*Rest.Normal;
@@ -1534,6 +1661,53 @@ void FAnimNode_UCSBones::ComputeSimulationBoneTransforms(const FSimulationFrame&
             Delta=SimFrames[I].Area>=1. ? SurfaceDelta :
                 FQuat::Slerp(Delta,SurfaceDelta,SimFrames[I].Area);
         }
+        auto& History=Particles[I].Surface;
+        if (bTrackSurface && P.Parent!=INDEX_NONE)
+        {
+            const FQuat Input=Poses[I].GetRotation();
+            const auto& Face=SimFrames[I];
+            const FVector Segment=Poses[I].GetLocation()-Poses[P.Parent].GetLocation();
+            const bool bRisk=(Face.bThin || History.bThin) && !Face.bFastPatch &&
+                !Face.Normal.IsNearlyZero() && !BindFrames[I].Normal.IsNearlyZero();
+            if (Dt>0.)
+            {
+                const FQuat Local=Input.Inverse()*Delta*Input;
+                if ((bRisk || History.Remaining>0.f) && History.Raw.SizeSquared()>0.f)
+                {
+                    // Project the change onto the incoming bone axis (swing/twist
+                    // decomposition). The sign of a quaternion is immaterial.
+                    const FVector Axis=Input.UnrotateVector(Segment.GetSafeNormal());
+                    const FQuat Step=FQuat(History.Raw).GetNormalized().Inverse()*Local;
+                    const double Along=FVector(Step.X,Step.Y,Step.Z).Dot(Axis);
+                    const double LengthSq=Along*Along+Step.W*Step.W;
+                    // Require more than a quarter turn on a collapsed face. During
+                    // recovery or milder compression only catch near-reversals.
+                    // cos^2(45/2) = sin^2(135/2) in degrees.
+                    constexpr double CosHalfSwingSq=.853553391;
+                    const double TwistThreshold=Face.bCollapsed ? .5 : CosHalfSwingSq;
+                    const bool bFlip=bRisk && LengthSq>CosHalfSwingSq && Along*Along>TwistThreshold*LengthSq;
+                    History.Remaining=bFlip ? .2f : FMath::Max(0.f,History.Remaining-float(Dt));
+                    if (History.Remaining>0.f && LengthSq>UE_SMALL_NUMBER && !Axis.IsNearlyZero())
+                    {
+                        const double Error=FMath::UnwindRadians(double(History.Twist)-2.*FMath::Atan2(Along,Step.W));
+                        // Release the correction over a bounded time. Small twists
+                        // immediately return to the unmodified surface orientation.
+                        const double Amount=FMath::Max(0.,FMath::Abs(Error)*FMath::Exp(-10.*Dt)
+                            -FMath::DegreesToRadians(270.*Dt));
+                        History.Twist=float(FMath::Sign(Error)*FMath::Min(Amount,
+                            FMath::DegreesToRadians(1200.*History.Remaining)));
+                    }
+                    else History.Twist=0.f;
+                    if (History.Twist==0.f) History.Remaining=0.f;
+                }
+                History.Raw=FQuat4f(Local);
+                History.bThin=Face.bThin;
+            }
+            // Right multiplication preserves the longitudinal axis exactly.
+            if (History.Twist!=0.f && !Segment.IsNearlyZero())
+                Delta=Delta*FQuat(Segment.GetSafeNormal(),double(History.Twist));
+        }
+        else if (History.Raw.SizeSquared()>0.f) History=FSurfaceHistory{};
         FTransform Solved = Poses[I];
         Solved.SetLocation(Display[I]); Solved.SetRotation((Delta*Solved.GetRotation()).GetNormalized());
         OutComponentSpaceTransforms.Add(Solved.GetRelativeTransform(World));

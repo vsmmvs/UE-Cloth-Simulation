@@ -126,7 +126,7 @@ void OpenUCSBoneBakeWindow(const TArray<UAnimSequence*>& SourceSequences, UAnimB
 		DetailsArgs, StructArgs, StructScope, FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧烘焙参数")));
 
 	TSharedRef<SWindow> Window = SNew(SWindow)
-		.Title(FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧离线烘焙 (v1.3.3)")))
+		.Title(FText::FromString(TEXT("UCS 骨骼布料 / 骨骼弹簧离线烘焙 (v1.3.8)")))
 		.ClientSize(FVector2D(660.f, 780.f))
 		.SupportsMinimize(false)
 		.SupportsMaximize(true);

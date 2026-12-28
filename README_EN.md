@@ -2,15 +2,39 @@
   <a href="README.md">简体中文</a> | <strong>English</strong>
 </p>
 
-# UE Cloth Simulation (UCS) — v1.3.3
+# UE Cloth Simulation (UCS) — v1.3.8
 
 ![UE Cloth Simulation Cover](Docs/Media/00_Fab_ListingCover_UCS_1920x1080.png)
 
 **UE Cloth Simulation (UCS)** is an open-source, native C++ cloth physics plugin for **Unreal Engine 5.8 (Windows x64)** providing **Bone Cloth**, **Bone Spring**, **Full Two-Way Mutual Collision (Bone ↔ Bone, Mesh ↔ Mesh, Bone/Spring ↔ Mesh)**, **Skeletal Mesh Cloth**, and the **v1.3.1 Offline Bone Cloth & Bone Spring Animation Baker (0 ms runtime physics cost)** with zero external third-party runtime dependencies.
 
-[Chinese User Guide (v1.3.3, includes Baking Tutorial)](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [Report an Issue / Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
+[Chinese User Guide (v1.3.8, includes Baking Tutorial)](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [Report an Issue / Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
 
 ---
+
+## Changes in v1.3.8
+
+- Improve contact response near pinned roots during fast leg raises and reduce extreme compression and stretching in adjacent bone segments.
+- Suppress abrupt local twist when automatically generated triangles flatten. The correction acts on output orientation and preserves simulated positions and swing direction.
+- Account for both thickness profiles when pairing a chain with a sheet. Increase the target gap gradually with distance from the anchor to reduce pressure from short ribbons.
+
+Rebuild both UCSBones and UCSBonesEditor when upgrading.
+
+### High-speed collision demos
+
+[Leg raise · 5 seconds](Docs/Media/01_High_Kick.mp4) · [Rapid spin · 5 seconds](Docs/Media/02_Rapid_Spin.mp4)
+
+Both panels use the same motion and 24 chains of 8 joints each. Capsule collision is disabled on the left and enabled on the right. Blue shows the bone-driven surface and orange shows the collider. Each clip includes a real-time pass and a quarter-speed replay.
+
+![Collision comparison during a leg raise and a spin](Docs/Media/High_Speed_Comparison.jpg)
+
+## Changes in v1.3.4
+
+Fixes a preview-only failure after recompiling an open Animation Blueprint. During EditorPreview initialization, UCS restores the generated pairing data from the new class defaults. The runtime path and authored node settings are unchanged.
+
+For bone cloth, direct pairs between a chain without faces and a triangulated surface now test segment interiors and use the reference pose to select the contact side. Existing surface pairs keep their previous solver. Rebuild both modules together.
+
+Compile the Animation Blueprint and select a node in its preview to see direct partners, including incoming references. A → B and B → C do not create A ↔ C. Add A or C to the other node’s list for that contact. The list shows compiled pairs. Yellow spheres show particle radii.
 
 ## Changes in v1.3.3
 
@@ -60,25 +84,25 @@ Bone cloth now batches bounds tests and contact activation and indexes small sur
 
 ## Installation (Source Build)
 
-This repository distributes **v1.3.3 pure C++ source** (no `Binaries/`), compatible with **Official Epic Launcher UE 5.8** as well as **custom source builds of UE 5.8** (such as MooaToon 5.8). Requires Visual Studio 2022 with the C++ Game Development workload.
+This repository distributes **v1.3.8 pure C++ source** (no `Binaries/`), compatible with **Official Epic Launcher UE 5.8** as well as **custom source builds of UE 5.8** (such as MooaToon 5.8). Requires Visual Studio 2022 with the C++ Game Development workload.
 
 > **Important**: Copy `UCS/` into **`<YourProject>/Plugins/UCS/`** — **do NOT place pure source directly into `Engine/Plugins/`**, as Unreal Engine refuses to auto-compile engine-directory plugins at startup (`Engine modules cannot be compiled at runtime`).
 
 1. Clone or download this repository and copy the **`UCS/`** folder into **`<YourProject>/Plugins/UCS/`** (verify path `<YourProject>/Plugins/UCS/UCS.uplugin`).
 2. If your project is Blueprint-only, add a single empty C++ class from the editor first to convert it to a C++ project, then close the editor.
 3. Open your `.uproject` and click **Yes** when prompted to compile `UCSBones` and `UCSBonesEditor` (or generate VS project files and build from your IDE).
-4. Open **Edit → Plugins** and ensure **UE Cloth Simulation (UCS) v1.3.3** is enabled.
+4. Open **Edit → Plugins** and ensure **UE Cloth Simulation (UCS) v1.3.8** is enabled.
 
-For full documentation, see [Chinese User Guide (v1.3.3)](Docs/UCS_User_Guide_CN.md) or [English User Guide](Docs/UCS_User_Guide_EN.md).
+For full documentation, see [Chinese User Guide (v1.3.8)](Docs/UCS_User_Guide_CN.md) or [English User Guide](Docs/UCS_User_Guide_EN.md).
 
 ---
 
 ## Technical Overview
 
-- **Version**: `v1.3.3` (Chinese localized editor UI & baking workflow)
+- **Version**: `v1.3.8` (Chinese localized editor UI & baking workflow)
 - **Code Modules**: `UCSBones` (Runtime), `UCSBonesEditor` (UncookedOnly / Editor)
 - **Supported Engine**: Official Unreal Engine 5.8 (Windows x64) and compatible UE 5.8 source builds
-- **Verified Targets**: Official UE 5.8.4 `RunUAT BuildPlugin` — Win64 Editor Development, Game Development, and Game Shipping (0 errors)
+- **1.3.8 validation**  Both modules were compiled and loaded in MooaToon 5.8.4 Win64 Editor. Animation baking was checked. Game Development and Shipping builds on stock UE have not been revalidated for this revision.
 - **Third-Party Dependencies**: None (100% native Unreal Engine C++)
 
 ---

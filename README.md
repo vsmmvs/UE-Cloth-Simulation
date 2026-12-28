@@ -2,15 +2,39 @@
   <strong>简体中文</strong> | <a href="README_EN.md">English</a>
 </p>
 
-# UE Cloth Simulation (UCS) — v1.3.3
+# UE Cloth Simulation (UCS) — v1.3.8
 
 ![UE Cloth Simulation 封面](Docs/Media/00_Fab_ListingCover_UCS_1920x1080.png)
 
 **UE Cloth Simulation（简称 UCS）** 是一款面向 **Unreal Engine 5.8（Windows x64）** 的开源原生 C++ 角色布料物理插件，在一套工作流中完整提供 **骨骼布料（Bone Cloth）**、**骨骼弹簧（Bone Spring）**、**全场景双向互碰撞（骨骼 ↔ 骨骼、网格 ↔ 网格、骨骼／弹簧 ↔ 网格）**、**骨骼网格布料（Skeletal Mesh Cloth）** 以及 **v1.3.1 新增的骨骼布料 / 骨骼弹簧离线动画烘焙系统（运行时 0 ms 物理开销）**，零外部第三方运行时依赖。
 
-[中文完整使用手册（含 v1.3.3 烘焙教程）](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [English Homepage](README_EN.md) · [问题反馈与支持 (Issues)](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
+[中文完整使用手册（含 v1.3.8 烘焙教程）](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [English Homepage](README_EN.md) · [问题反馈与支持 (Issues)](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
 
 ---
+
+## v1.3.8 修订
+
+- 改善高速抬腿时固定端附近的碰撞响应，减少相邻骨段的极端拉伸与压缩。
+- 自动生成的布面三角形被压扁时，抑制局部骨骼的异常扭转。修正仅作用于输出朝向，保留粒子位置和摆动方向。
+- 线链与布面配对时，同时考虑双方的碰撞厚度。靠近固定端的目标间距随可用链长逐渐增大，减轻短缎带对裙面的挤压。
+
+升级时请一起重新编译 UCSBones 和 UCSBonesEditor。
+
+### 高速碰撞演示
+
+[高速抬腿 · 5 秒](Docs/Media/01_High_Kick.mp4) · [快速旋转 · 5 秒](Docs/Media/02_Rapid_Spin.mp4)
+
+两段演示使用 24 条骨链，每条 8 个关节。左右两侧输入相同，左侧关闭胶囊碰撞，右侧开启。蓝色为骨链驱动的示意布面，橙色为碰撞体。每段包含原速播放和四分之一速回放。
+
+![抬腿和转身时的碰撞开关对比](Docs/Media/High_Speed_Comparison.jpg)
+
+## v1.3.4 修订
+
+修复已打开的动画蓝图重新编译后，预览实例丢失互碰撞配对的问题。仅在编辑器预览实例初始化时，从新生成类的默认对象恢复配对数据。保留节点参数和接线。
+
+骨骼布料的无面线链与三角布面直接配对时，新增线段内部接触检测，并按参考姿势判断分离方向。双布面仍使用原求解路径。升级时请一起重新编译运行时和编辑器模块。
+
+编译动画蓝图，在动画蓝图预览模式下选中节点即可查看直接配对，包含对方指定的关系。A → B 和 B → C 不会自动生成 A ↔ C。需要这组碰撞时，在 A 或 C 的目标列表中补上另一方即可。列表显示已编译的关系，黄色球表示粒子半径。
 
 ## v1.3.3 修订
 
@@ -60,14 +84,14 @@
 
 ## 安装与编译指南（源码版）
 
-本仓库直接提供 **v1.3.3 纯源码**（不含 `Binaries/`），兼容 **Epic 官方启动器版 UE 5.8** 以及 **任意自编译源码版 UE 5.8 / MooaToon 5.8**（需安装 Visual Studio 2022 及 C++ 游戏开发工作负载）。
+本仓库直接提供 **v1.3.8 纯源码**（不含 `Binaries/`），兼容 **Epic 官方启动器版 UE 5.8** 以及 **任意自编译源码版 UE 5.8 / MooaToon 5.8**（需安装 Visual Studio 2022 及 C++ 游戏开发工作负载）。
 
 > **重要提醒**：请**务必将 `UCS` 放到工程目录 `<你的工程>/Plugins/UCS/`**，**切勿直接把纯源码放进引擎目录 `Engine/Plugins/`**（UE 启动时不会自动编译引擎目录插件，会报 `Engine modules cannot be compiled at runtime`）。
 
 1. 克隆或下载本仓库，将仓库内的 **`UCS/`** 文件夹复制到 **`<你的工程>/Plugins/UCS/`**（确保路径为 `Plugins/UCS/UCS.uplugin`，不要多套一层目录）。
 2. 如果是纯蓝图工程，请先在编辑器中新建任意一个空 C++ 类转为 C++ 工程，然后关闭编辑器。
 3. 双击 `.uproject` 打开工程，在弹窗提示重新编译 `UCSBones` / `UCSBonesEditor` 模块时点击 **是（Yes）** 即可自动编译（或右键 `.uproject` → `Generate Visual Studio project files` 后在 IDE 中编译）。
-4. 打开 **编辑 → 插件（Edit → Plugins）**，确认 **UE Cloth Simulation (UCS) v1.3.3** 已勾选启用。
+4. 打开 **编辑 → 插件（Edit → Plugins）**，确认 **UE Cloth Simulation (UCS) v1.3.8** 已勾选启用。
 5. 快速验证：
    - 在动画蓝图 **AnimGraph** 中右键搜索 **UCS 骨骼动力学**；
    - 在顶部 **工具（Tools）→ UCS 物理工具** 中可打开 **UCS：骨骼布料 / 骨骼弹簧烘焙...**；
@@ -82,7 +106,7 @@
 ```text
 UE-Cloth-Simulation/
 ├── UCS/                        # 插件源码根目录（复制到 <你的工程>/Plugins/UCS/）
-│   ├── UCS.uplugin             # 插件清单（v1.3.3，Win64）
+│   ├── UCS.uplugin             # 插件清单（v1.3.8，Win64）
 │   ├── Source/
 │   │   ├── UCSBones/           # Runtime 模块（骨骼布料/弹簧/网格布料/互碰撞核心求解）
 │   │   └── UCSBonesEditor/     # UncookedOnly 模块（AnimGraph 节点、代理画笔、碰撞体工具、离线烘焙器）
@@ -97,10 +121,10 @@ UE-Cloth-Simulation/
 
 ## 模块与平台规格
 
-- **当前版本**：`v1.3.3`（界面与烘焙工具为中文汉化版）
+- **当前版本**：`v1.3.8`（界面与烘焙工具为中文汉化版）
 - **包含模块**：`UCSBones`（Runtime 运行时求解模块）、`UCSBonesEditor`（UncookedOnly 编辑工具、AnimGraph 节点与离线烘焙模块）
 - **支持引擎**：官方 Unreal Engine 5.8（Windows x64）及兼容的 UE 5.8 源码版引擎（如 MooaToon 5.8）
-- **验证状态**：已通过官方 UE 5.8.4 `RunUAT BuildPlugin`（Win64 Editor Development / Game Development / Game Shipping）全目标零错误编译与纯蓝图加载验证
+- **1.3.8 验证范围**  在 MooaToon 5.8.4 Win64 Editor 中编译、加载两个模块并验证动画烘焙。此版本尚未重新验证官方 UE 的 Game Development 和 Shipping 构建。
 - **第三方依赖**：无（100% 纯原生 Unreal Engine C++）
 
 ---

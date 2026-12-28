@@ -58,6 +58,23 @@ inline V TriangleWeights(V P,V A,V B,V C)
     return V(1-U-W,U,W);
 }
 
+// Clip the projected line to all three half spaces of the finite face.
+// Signed height is affine on this interval, so its minimum is at an end.
+inline bool ClipLineFace(V A,V B,V U,V W,V Normal,float& Lo,float& Hi)
+{
+    const V X=W^Normal,Y=Normal^U;
+    const float Area=U|X;
+    const float AX=A|X, AY=A|Y, BX=B|X, BY=B|Y;
+    auto Clip=[&](float P,float Q)
+    {
+        if (P<0.f && Q<0.f) return false;
+        if (P<0.f) Lo=FMath::Max(Lo,P/(P-Q));
+        if (Q<0.f) Hi=FMath::Min(Hi,P/(P-Q));
+        return Lo<=Hi;
+    };
+    return Clip(AX,BX) && Clip(AY,BY) && Clip(Area-AX-AY,Area-BX-BY);
+}
+
 inline V WeightedPoint(V Weights, V A, V B, V C)
 {
     return A*Weights.X+B*Weights.Y+C*Weights.Z;

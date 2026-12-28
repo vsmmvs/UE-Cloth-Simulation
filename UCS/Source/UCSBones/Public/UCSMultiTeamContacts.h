@@ -29,6 +29,9 @@ struct FContactTeamInput
     // Radius samples in local metres along normalized cloth depth.
     float Thickness[16]{};
     TConstArrayView<TArray<float>> BindClearanceCm;
+    // Per partner, sign of the line chain relative to each oriented bind face.
+    TConstArrayView<TArray<int8>> LineSides;
+    float BindOrientation = 1.f;
     float BindScale = 1.f;
     bool bBoneClothSurface = false;
     float ClothMass = 0.f;
@@ -148,6 +151,17 @@ private:
         int32 QueryIndex;
     };
 
+    struct FLineContact
+    {
+        FIntPoint Edge;
+        FIntVector Face;
+        FVector3f Normal, Weights;
+        float T, Gap, StepLimit, SheetReaction;
+    };
+    TArray<FLineContact> LineContacts;
+    TArray<int32> ActiveLines;
+    void FindLineContacts(FIntPoint Pair);
+    void ProjectLineContacts(bool bReaction);
     void Build(TConstArrayView<FContactTeamInput> Teams);
     void Detect(int32 TeamIndex, int32 PrimitiveIndex, int32 PartnerIndex, bool bSupplement);
     void TestContact(int32 FirstTeam, int32 FirstIndex, int32 SecondTeam, int32 SecondIndex, bool bSupplement);

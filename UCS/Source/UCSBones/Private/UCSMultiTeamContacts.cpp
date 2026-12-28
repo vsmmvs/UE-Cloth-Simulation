@@ -946,6 +946,194 @@ float FMultiTeamContactSolver::Relax()
     return Residual;
 }
 
+void FMultiTeamContactSolver::FindLineContacts(FIntPoint Pair)
+{
+    using namespace ContactGeometry;
+    const auto& Line=TeamState[Pair.X];
+    auto& Sheet=TeamState[Pair.Y];
+    const auto& Input=ActiveInputs[Pair.X];
+    const auto& Signs=Input.LineSides[Pair.Y];
+    const auto& Tables=Input.BindClearanceCm;
+    const float* GapCm=Tables.IsValidIndex(Pair.Y) && Tables[Pair.Y].Num()==Line.ParticleCount
+        ? Tables[Pair.Y].GetData() : nullptr;
+    // A bone surface stops at joint centres. Extend the in-plane support
+    // of a rounded edge by one sheet radius, without increasing the
+    // maximum normal separation. Leave pivot freedom on a pinned link.
+    constexpr float Support=.8f;
+    float MaxRadius=0.f;
+    for (float R : ActiveInputs[Pair.Y].Thickness) MaxRadius=FMath::Max(MaxRadius,R);
+    for (int32 Index=0; Index<Line.ParticleCount+Line.EdgeCount; ++Index)
+    {
+        const FPrimitive& P=Line.Primitives[Index];
+        if (!P.bValid) continue;
+        const bool bPoint=Index<Line.ParticleCount;
+        const int32 I=P.Id.X,J=bPoint?I:P.Id.Y;
+        if (Pins[I] && Pins[J]) continue;
+        const V A=Now[I],B=Now[J];
+        float Best=0.f;
+        V Blend=V::ZeroVector;
+        FLineContact Hit{};
+        const uint64 Stamp=++QueryStamp;
+        const FBox3f Query=P.Bounds.ExpandBy(MaxRadius*ActiveInputs[Pair.Y].LocalToSolver.GetScale3D().GetAbsMax());
+        float MaxGap=TNumericLimits<float>::Max();
+        if (!GapCm && bPoint)
+            for (int32 K=Line.AdjacencyOffsets[Index]; K<Line.AdjacencyOffsets[Index+1]; ++K)
+            {
+                const auto& Edge=Line.Primitives[Line.Adjacency[K]];
+                if (Edge.VertexCount==2 && (Pins[Edge.Id.X] || Pins[Edge.Id.Y]))
+                    MaxGap=FMath::Min(MaxGap,Support*V::Dist(Predicted[Edge.Id.X],Predicted[Edge.Id.Y]));
+            }
+        Sheet.Grids[2].Visit(Query,[&](int32 Slot)
+        {
+            if (Sheet.QueryStamps[Slot]==Stamp) return;
+            Sheet.QueryStamps[Slot]=Stamp;
+            const FPrimitive& F=Sheet.Primitives[Slot];
+            if (!F.bValid || !Query.Intersect(F.Bounds)) return;
+            const FIntVector Id=F.Id;
+            const V C=Now[Id.X],D=Now[Id.Y],E=Now[Id.Z];
+            const V U=D-C,W=E-C;
+            V N=U^W;
+            if (!N.Normalize(1.e-16f)) return;
+            const int32 Face=Slot-Sheet.Grids[2].FirstIndex;
+            float Side=Signs[(I-Line.Offset)*Sheet.FaceCount+Face]*ActiveInputs[Pair.Y].BindOrientation;
+            if (Side==0.f) Side=((Old[I]-Old[Id.X])|N)<0.f?-1.f:1.f;
+            const float Radius=P.Thickness+F.Thickness;
+            if (Radius<=0.f) return;
+            float T=0.f;
+            if (!bPoint)
+            {
+                float Lo=0.f,Hi=1.f;
+                if (ClipLineFace(A-C,B-C,U,W,N,Lo,Hi)) T=((B-A)|N)*Side<0.f?Hi:Lo;
+                else
+                {
+                    // The capsule can graze a rim even when neither endpoint
+                    // nor the projected segment lies inside the face.
+                    float Distance=Radius*Radius;
+                    for (int32 K=0; K<3; ++K)
+                    {
+                        const V Start=Now[Id[K]],End=Now[Id[(K+1)%3]];
+                        const auto ST=SegmentParameters(A,B,Start,End,1.e-12f);
+                        const float D2=(FMath::Lerp(A,B,ST.X)-FMath::Lerp(Start,End,ST.Y)).SizeSquared();
+                        if (D2<Distance) { T=ST.X; Distance=D2; }
+                    }
+                }
+                // Endpoints have their own rounded point/face contact.
+                if (T<=.02f || T>=.98f) return;
+            }
+            N*=Side;
+            const V X=FMath::Lerp(A,B,T);
+            const V Weights=TriangleWeights(X,C,D,E);
+            const V Error=X-WeightedPoint(Weights,C,D,E);
+            const float Height=Error|N;
+            const float OffsetSq=FMath::Max(0.f,Error.SizeSquared()-Height*Height);
+            // Use the actual contact parameter. A midpoint cap on a long
+            // segment can still amplify a correction arbitrarily close to a pin.
+            const float SupportRadius=GapCm?FMath::Min(Radius,.01f*Input.BindScale*
+                FMath::Lerp(GapCm[I-Line.Offset],GapCm[J-Line.Offset],T)):Radius;
+            const float Rim=GapCm?FMath::Min(F.Thickness,SupportRadius):F.Thickness;
+            const float TangentSq=FMath::Square(FMath::Max(0.f,FMath::Sqrt(OffsetSq)-Rim));
+            if (TangentSq>=SupportRadius*SupportRadius) return;
+            // Don't recover against the far side of a closed surface. A swept
+            // crossing can still be caught beyond the current radius.
+            if (Height<-Radius && ((FMath::Lerp(Old[I],Old[J],T)-
+                WeightedPoint(Weights,Old[Id.X],Old[Id.Y],Old[Id.Z]))|N)<0.f) return;
+            const float Free=(Pins[I]?0.f:1.f-T)+(Pins[J]?0.f:T);
+            const float Target=FMath::Sqrt(SupportRadius*SupportRadius-TangentSq);
+            float Gap=Target;
+            if (!GapCm)
+                Gap=bPoint?FMath::Min(Target,MaxGap):
+                    Free*((Pins[I] || Pins[J])?FMath::Min(Target,Support*V::Dist(A,B)):Target);
+            else if (!bPoint && (Pins[I] || Pins[J]))
+            {
+                // Don't transfer the pinned end's irreducible penetration to
+                // the free end. Keep the reachable part of the constraint.
+                const float PinHeight=((Pins[I]?A:B)-C)|N;
+                Gap+=FMath::Min(0.f,PinHeight)*(1.f-Free);
+            }
+            const float Penetration=(Gap-Height)*Free;
+            if (Penetration<=0.f) return;
+            Blend+=N*FMath::Square(Penetration);
+            if (Penetration<=Best) return;
+            Best=Penetration;
+            Hit={FIntPoint(I,J),Id,N,Weights,T,Gap,.012f*ActiveInputs[Pair.X].BindScale,
+                Sheet.Partners.IsEmpty()?1.f:.025f};
+        });
+        // Merge the local normal cone before projecting. Solving the deepest
+        // face alone can snap a line between adjacent folds each substep.
+        if (Best>0.f)
+        {
+            const V Normal=Blend.GetSafeNormal(1.e-16f);
+            if ((Normal|Hit.Normal)>.5f)
+            {
+                const FIntVector F=Hit.Face;
+                const V Error=FMath::Lerp(A,B,Hit.T)-WeightedPoint(Hit.Weights,Now[F.X],Now[F.Y],Now[F.Z]);
+                Hit.Gap+=Error|(Normal-Hit.Normal);
+                Hit.Normal=Normal;
+            }
+            LineContacts.Add(Hit);
+        }
+    }
+}
+
+void FMultiTeamContactSolver::ProjectLineContacts(bool bReaction)
+{
+    using namespace ContactGeometry;
+    auto Inv=[&](int32 I){return Pins[I]?0.f:InverseMass[I];};
+    auto Move=[&](int32 I,V Delta)
+    {
+        if (!Pins[I]) Now[I]+=V::VectorPlaneProject(Delta,PlaneNormals[I]);
+    };
+    for (int32 Pass=0; Pass<(bReaction?1:4); ++Pass)
+    {
+        for (const FLineContact& H : LineContacts)
+        {
+            const int32 I=H.Edge.X,J=H.Edge.Y;
+            const auto F=H.Face;
+            const V Surface=WeightedPoint(H.Weights,Now[F.X],Now[F.Y],Now[F.Z]);
+            const float Error=H.Gap-((FMath::Lerp(Now[I],Now[J],H.T)-Surface)|H.Normal);
+            if (Error<=0.f) continue;
+            const float A=(1.f-H.T)*Inv(I),B=H.T*Inv(J);
+            float Weight=(1.f-H.T)*A+H.T*B;
+            if (bReaction)
+                for (int32 K=0; K<3; ++K)
+                    Weight+=FMath::Square(H.Weights[K])*Inv(F[K]);
+            if (Weight<=1.e-10f) continue;
+            // A single line sample loads a small part of a supported cloth
+            // patch. Under-relax its reaction before resolving adjacent layers.
+            // An independent sheet takes the full inverse-mass response.
+            const float Reaction=H.SheetReaction;
+            float MaxInv=FMath::Max(A,B);
+            if (bReaction)
+                for (int32 K=0; K<3; ++K)
+                    MaxInv=FMath::Max(MaxInv,H.Weights[K]*Inv(F[K]));
+            const V Push=H.Normal*FMath::Min(.8f*Error/Weight,H.StepLimit/MaxInv);
+            Move(I,Push*A);
+            Move(J,Push*B);
+            if (bReaction)
+                for (int32 K=0; K<3; ++K)
+                    Move(F[K],-Push*H.Weights[K]*Inv(F[K])*Reaction);
+        }
+        // Preserve the length predicted by the line solver, including authored
+        // stretch. Limit only the additional strain caused by depenetration.
+        for (int32 LineIndex : ActiveLines)
+        {
+            const auto& Line=TeamState[LineIndex];
+            for (int32 K=0; K<Line.EdgeCount; ++K)
+            {
+                const auto Id=Line.Primitives[Line.ParticleCount+K].Id;
+                const int32 I=Id.X,J=Id.Y;
+                const V D=Now[J]-Now[I];
+                const float Length=D.Size(),Sum=Inv(I)+Inv(J);
+                if (Length<=1.e-7f || Sum<=0.f) continue;
+                const V Push=D*((Length-V::Dist(Predicted[I],Predicted[J]))/(Length*Sum));
+                Move(I,Push*Inv(I));
+                Move(J,-Push*Inv(J));
+            }
+        }
+    }
+}
+
+
 FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Teams,TConstArrayView<FIntPoint> InPairs,bool bSelf,bool bLegacyBroadphase)
 {
     TGuardValue<TConstArrayView<FContactTeamInput>> InputScope(ActiveInputs,Teams);
@@ -962,11 +1150,31 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
     for (const FIntPoint Pair : NormalizedPairs)
         if (Unique==0 || NormalizedPairs[Unique-1]!=Pair) NormalizedPairs[Unique++]=Pair;
     NormalizedPairs.SetNum(Unique,EAllowShrinking::No);
+    // A line crossing a triangle interior is not a point/face or an edge/edge
+    // event. Use the bound side of the chain for these pairs only.
+    TArray<FIntPoint,TInlineAllocator<4>> LinePairs;
+    if (!bSelf && !bLegacyBroadphase)
+    {
+        int32 Keep=0;
+        for (FIntPoint Pair : NormalizedPairs)
+        {
+            const FIntPoint Key=Pair;
+            if (!Teams[Pair.X].Triangles.IsEmpty()) Swap(Pair.X,Pair.Y);
+            const auto& L=Teams[Pair.X];
+            const auto& S=Teams[Pair.Y];
+            if (L.bBoneClothSurface && S.bBoneClothSurface && L.Triangles.IsEmpty() &&
+                !L.ContactEdges.IsEmpty() && !S.Triangles.IsEmpty() && L.LineSides.IsValidIndex(Pair.Y) &&
+                L.LineSides[Pair.Y].Num()==int64(L.Position.Num())*S.Triangles.Num())
+                LinePairs.Add(Pair);
+            else NormalizedPairs[Keep++]=Key;
+        }
+        NormalizedPairs.SetNum(Keep,EAllowShrinking::No);
+    }
     bool bChanged=TeamState.Num()!=Teams.Num() || Pairs!=NormalizedPairs || bSelf!=bSelfContact;
     TeamState.SetNum(Teams.Num(),EAllowShrinking::No);
     int32 Total=0;
     bool bStatic=false;
-    bool bSurfaces=false;
+    bool bSurfaces=!LinePairs.IsEmpty();
     if (!bSelf && !bLegacyBroadphase)
         for (const FIntPoint Pair : NormalizedPairs)
             bSurfaces |= Teams[Pair.X].bBoneClothSurface && Teams[Pair.Y].bBoneClothSurface;
@@ -1099,6 +1307,33 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
         }
         return FMath::Sqrt(CorrectionSquared);
     };
+    LineContacts.Reset();
+    ActiveLines.Reset();
+    for (FIntPoint Pair : LinePairs)
+    {
+        const int32 Before=LineContacts.Num();
+        FindLineContacts(Pair);
+        if (LineContacts.Num()>Before) ActiveLines.AddUnique(Pair.X);
+    }
+    if (!LineContacts.IsEmpty())
+    {
+        ProjectLineContacts(true);
+        // A reaction can bring another pair into contact before Relax sees it.
+        // Refresh only participating grids whose padded snapshot was left.
+        auto Refresh=[&](int32 Index)
+        {
+            auto& Team=TeamState[Index];
+            if (Team.Partners.IsEmpty()) return;
+            for (int32 I=0; I<Team.ParticleCount; ++I)
+            {
+                const int32 G=Team.Offset+I;
+                if ((Now[G]-GridSnapshotNow[G]).SizeSquared()>GridSnapshotDistanceSquared)
+                    MarkGridDirty(Team,I);
+            }
+        };
+        for (FIntPoint Pair : LinePairs) { Refresh(Pair.X); Refresh(Pair.Y); }
+        if (bGridDirty) UpdateDirtyPrimitives();
+    }
     const int32 Baseline=bRecoveredOverlap?16:4;
     const int32 Maximum=bStatic?24:Baseline;
     bool bSignificantStatic=false, bStaticPressure=false;
@@ -1124,9 +1359,18 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
         if (Iteration+1>=Minimum && Residual<.01f && StaticCorrection<.01f && !bGridDirty && Before==Contacts.Num()) break;
     }
 
+    if (!LineContacts.IsEmpty())
+    {
+        // Finish on the more flexible line after the surfaces have resolved
+        // their own constraints. Never push a surface under a second layer here.
+        ProjectLineContacts(false);
+        for (int32 Index : ActiveLines)
+            if (TeamState[Index].bStatic) ProjectStaticTeam(Index);
+    }
+
     // Allow ordinary collision separation while bounding the correction passed
     // to velocity reconstruction when a collider traps overlapping cloth.
-    if (bSignificantStatic && !bSelfContact && !Pairs.IsEmpty())
+    if (bSignificantStatic && !bSelfContact && (!Pairs.IsEmpty() || !LinePairs.IsEmpty()))
         for (int32 Index=0; Index<TeamState.Num(); ++Index)
         {
             const FTeam& Team=TeamState[Index];
@@ -1164,7 +1408,7 @@ FIntVector FMultiTeamContactSolver::Solve(TConstArrayView<FContactTeamInput> Tea
             else Input.Position[Particle]+=Input.LocalToSolver.InverseTransformVector(ContactCentimetres(Now[Global]-Predicted[Global]));
         }
     }
-    FIntVector Result(NumPointFaceContacts,Contacts.Num()-NumPointFaceContacts,0);
+    FIntVector Result(NumPointFaceContacts+LineContacts.Num(),Contacts.Num()-NumPointFaceContacts,0);
     for (TConstSetBitIterator<> Flag(IntersectionFlags); Flag; ++Flag) ++Result.Z;
     return Result;
 }

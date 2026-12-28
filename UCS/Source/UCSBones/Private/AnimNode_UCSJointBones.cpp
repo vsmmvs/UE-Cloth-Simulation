@@ -5,6 +5,142 @@
 #include "UCSContactGeometry.h"
 #include "Animation/AnimInstanceProxy.h"
 
+namespace
+{
+// Preserve the coupled point/face and edge path only when the combined
+// contact envelope clears this sheet at bind, including its own radius.
+// Check the entire segment, including a possible hit inside a large face.
+bool LineClearsSheet(const TArray<FVector3f>& Line, const TArray<FIntPoint>& Edges,
+    const TArray<FVector3f>& Sheet, const TArray<FIntVector>& Faces, float Radius)
+{
+    using namespace UCSMesh::ContactGeometry;
+    for (const FIntPoint Edge : Edges)
+    {
+        const V A=Line[Edge.X], B=Line[Edge.Y];
+        FBox3f Bounds(ForceInit);
+        Bounds+=A;
+        Bounds+=B;
+        Bounds=Bounds.ExpandBy(Radius);
+        for (const FIntVector F : Faces)
+        {
+            const V C=Sheet[F.X], D=Sheet[F.Y], E=Sheet[F.Z];
+            FBox3f Box(ForceInit);
+            Box+=C;
+            Box+=D;
+            Box+=E;
+            if (!Bounds.Intersect(Box)) continue;
+            V N=(D-C)^(E-C);
+            float Lo=0.f, Hi=1.f;
+            if (N.Normalize(1.e-12f) && ClipLineFace(A-C,B-C,D-C,E-C,N,Lo,Hi))
+            {
+                const float X=(FMath::Lerp(A,B,Lo)-C)|N, Y=(FMath::Lerp(A,B,Hi)-C)|N;
+                if (FMath::Min(X,Y)<=Radius && FMath::Max(X,Y)>=-Radius) return false;
+            }
+            for (int32 K=0; K<3; ++K)
+            {
+                const V U=Sheet[F[K]], W=Sheet[F[(K+1)%3]];
+                const auto ST=SegmentParameters(A,B,U,W,1.e-8f);
+                if ((FMath::Lerp(A,B,ST.X)-FMath::Lerp(U,W,ST.Y)).SizeSquared()<=Radius*Radius)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+// A strip can change winding where one chain ends. Propagate orientation through
+// manifold edges without touching the original mesh or its bending constraints.
+template<typename TParticles>
+void BuildLineBindSides(const TParticles& Particles, const TArray<FVector3f>& Line,
+    const TArray<FVector3f>& Surface, const TArray<FIntVector>& Faces, TArray<int8>& Sides)
+{
+    using namespace UCSMesh::ContactGeometry;
+    struct FEdgeUse { int32 First=0, Second=0; };
+    TMap<FIntPoint,FEdgeUse> Uses;
+    TArray<FVector3f> Normals;
+    Normals.Reserve(Faces.Num());
+    auto Key=[](int32 A,int32 B){ return FIntPoint(FMath::Min(A,B),FMath::Max(A,B)); };
+    for (int32 J=0; J<Faces.Num(); ++J)
+    {
+        const FIntVector F=Faces[J];
+        const auto N=((Surface[F.Y]-Surface[F.X])^(Surface[F.Z]-Surface[F.X])).GetSafeNormal();
+        Normals.Add(N);
+        if (N.IsNearlyZero()) continue;
+        for (int32 K=0; K<3; ++K)
+        {
+            const int32 A=F[K], B=F[(K+1)%3];
+            FEdgeUse& Use=Uses.FindOrAdd(Key(A,B));
+            const int32 Id=A<B?J+1:-(J+1);
+            if (!Use.First) Use.First=Id;
+            else if (!Use.Second) Use.Second=Id;
+            else Use.First=Use.Second=MAX_int32; // non-manifold seam
+        }
+    }
+    Sides.Init(0,Line.Num()*Faces.Num());
+    TArray<int8> Orientation,RootSide;
+    Orientation.Init(0,Faces.Num());
+    TArray<int32> Patch;
+    TArray<float> Depth;
+    for (int32 Seed=0; Seed<Faces.Num(); ++Seed)
+    {
+        if (Orientation[Seed] || Normals[Seed].IsNearlyZero()) continue;
+        Orientation[Seed]=1;
+        Patch.Reset();
+        Patch.Add(Seed);
+        bool bConsistent=true;
+        for (int32 Next=0; Next<Patch.Num(); ++Next)
+        {
+            const int32 J=Patch[Next];
+            const auto F=Faces[J];
+            for (int32 K=0; K<3; ++K)
+            {
+                const auto& Use=Uses.FindChecked(Key(F[K],F[(K+1)%3]));
+                if (!Use.Second || Use.First==MAX_int32) continue;
+                const int32 Other=FMath::Abs(FMath::Abs(Use.First)==J+1?Use.Second:Use.First)-1;
+                const int8 Sign=(Use.First<0)==(Use.Second<0)?int8(-Orientation[J]):Orientation[J];
+                if (Orientation[Other]) bConsistent &= Orientation[Other]==Sign;
+                else { Orientation[Other]=Sign; Patch.Add(Other); }
+            }
+        }
+        if (!bConsistent) continue;
+        // Use the shallowest reliable sample on each chain for this connected
+        // patch. A tip beyond the hem does not define the side at the anchor.
+        RootSide.Init(0,Line.Num());
+        Depth.Init(TNumericLimits<float>::Max(),Line.Num());
+        for (int32 I=0; I<Line.Num(); ++I)
+        {
+            const int32 Root=Particles[I].Root;
+            if (!Depth.IsValidIndex(Root) || Particles[I].Depth>=Depth[Root]) continue;
+            float Best=TNumericLimits<float>::Max(), SignedGap=0.f;
+            for (int32 J : Patch)
+            {
+                const auto F=Faces[J];
+                const auto A=Surface[F.X], B=Surface[F.Y], C=Surface[F.Z];
+                const auto Gap=Line[I]-WeightedPoint(TriangleWeights(Line[I],A,B,C),A,B,C);
+                const float D2=Gap.SizeSquared();
+                const float Offset=(Gap|Normals[J])*Orientation[J];
+                if (D2<Best || (D2==Best && FMath::Abs(Offset)>FMath::Abs(SignedGap)))
+                {
+                    Best=D2;
+                    SignedGap=Offset;
+                }
+            }
+            // Ignore near-coincidences (<0.1 mm) and gaps whose tangential
+            // component dominates, e.g. at the rim of a disconnected panel.
+            if (FMath::Abs(SignedGap)<.01f || SignedGap*SignedGap<.5f*Best) continue;
+            Depth[Root]=Particles[I].Depth;
+            RootSide[Root]=SignedGap>0.f?1:-1;
+        }
+        for (int32 I=0; I<Line.Num(); ++I)
+        {
+            const int32 Root=Particles[I].Root;
+            if (!RootSide.IsValidIndex(Root) || !RootSide[Root]) continue;
+            for (int32 J : Patch) Sides[I*Faces.Num()+J]=int8(RootSide[Root]*Orientation[J]);
+        }
+    }
+}
+}
+
 #if WITH_EDITOR
 void FAnimNode_UCSJointBones::CollectSimulatedBoneNames(const FBoneContainer& Bones, TSet<FName>& OutBoneNames) const
 {
@@ -92,12 +228,23 @@ void FAnimNode_UCSJointBones::InitializeBoneReferences(const FBoneContainer& Bon
     // skeleton, never the first animation sample (which may be intersecting).
     // Do not transfer a tight clearance to unrelated partners of a third layer.
     for (auto& Group : Runtime) Group.BindClearance.SetNum(Runtime.Num());
+    int32 RemainingSideEntries=1024*1024;
     for (FIntPoint Pair : Pairs)
     {
         FGroupRuntime& A=Runtime[Pair.X];
         FGroupRuntime& B=Runtime[Pair.Y];
         if (A.GetNode().Mode!=EUCSBoneMode::BoneCloth || B.GetNode().Mode!=EUCSBoneMode::BoneCloth ||
-            A.GetNode().Faces.IsEmpty() || B.GetNode().Faces.IsEmpty()) continue;
+            (A.GetNode().Faces.IsEmpty() && B.GetNode().Faces.IsEmpty())) continue;
+        const bool bLineA=A.GetNode().Faces.IsEmpty();
+        const bool bLinePair=bLineA || B.GetNode().Faces.IsEmpty();
+        if (bLinePair)
+        {
+            const int32 VertexCount=(bLineA?A:B).GetNode().Particles.Num();
+            const int32 FaceCount=(bLineA?B:A).GetNode().Faces.Num();
+            const int64 Entries=int64(VertexCount)*FaceCount;
+            if (!Entries || Entries>RemainingSideEntries || FaceCount>32768) continue;
+            RemainingSideEntries-=int32(Entries);
+        }
         using namespace UCSMesh::ContactGeometry;
         auto Limits=[&](FGroupRuntime& G)->TArray<float>&
         {
@@ -106,7 +253,8 @@ void FAnimNode_UCSJointBones::InitializeBoneReferences(const FBoneContainer& Bon
         auto Rest=[&](FGroupRuntime& G)
         {
             const auto& Node=G.GetNode();
-            Limits(G).Init(TNumericLimits<float>::Max(),Node.Particles.Num()+G.ContactEdges.Num()+Node.Faces.Num());
+            if (!bLinePair)
+                Limits(G).Init(TNumericLimits<float>::Max(),Node.Particles.Num()+G.ContactEdges.Num()+Node.Faces.Num());
             TArray<FVector3f> Result;
             for (const auto& P : Node.Particles)
             {
@@ -118,6 +266,60 @@ void FAnimNode_UCSJointBones::InitializeBoneReferences(const FBoneContainer& Bon
             return Result;
         };
         const auto X=Rest(A), Y=Rest(B);
+        if (bLinePair)
+        {
+            auto& Line=bLineA?A:B;
+            const auto& Surface=bLineA?B:A;
+            const int32 L=bLineA?Pair.X:Pair.Y, S=bLineA?Pair.Y:Pair.X;
+            bool bOtherLinePartner=false, bLayered=false;
+            for (const FIntPoint Other : Pairs)
+            {
+                if (Other==Pair) continue;
+                bOtherLinePartner |= Other.X==L || Other.Y==L;
+                if (Other.X==S || Other.Y==S)
+                {
+                    const auto& Neighbor=Runtime[Other.X==S?Other.Y:Other.X].GetNode();
+                    bLayered |= Neighbor.Mode==EUCSBoneMode::BoneCloth && !Neighbor.Faces.IsEmpty();
+                }
+            }
+            if (bLayered && !bOtherLinePartner)
+            {
+                // The two features can be at different normalized depths.
+                // Use separate maxima, in the same reference cm as Rest().
+                auto MaxRadius=[](const auto& Config)
+                {
+                    float Multiplier=0.f;
+                    for (int32 Sample=0; Sample<16; ++Sample)
+                        Multiplier=FMath::Max(Multiplier,
+                            Config.ThicknessByDepth.GetRichCurveConst()->Eval(Sample/15.f,1.f));
+                    return FMath::Max(.001f,Config.SurfaceThickness)*Multiplier;
+                };
+                const float Radius=MaxRadius(Groups[L])+MaxRadius(Groups[S]);
+                if (LineClearsSheet(bLineA?X:Y,Line.ContactEdges,bLineA?Y:X,Surface.GetNode().Faces,Radius))
+                {
+                    RemainingSideEntries+=Line.GetNode().Particles.Num()*Surface.GetNode().Faces.Num();
+                    continue;
+                }
+            }
+            // A pin cannot separate. Ramp the allowed gap with rest arc length
+            // from the nearest chain anchor, independent of sampling density.
+            // Store cm here and apply the instance scale in the contact solver.
+            const auto& Positions=bLineA?X:Y;
+            const auto& Particles=Line.GetNode().Particles;
+            auto& GapCm=Line.BindClearance[S];
+            GapCm.SetNumUninitialized(Particles.Num());
+            constexpr float GapPerLength=.30f;
+            for (int32 I=0; I<Particles.Num(); ++I)
+            {
+                const int32 Parent=Particles[I].Parent;
+                GapCm[I]=Parent==INDEX_NONE?0.f:GapCm[Parent]+
+                    GapPerLength*V::Dist(Positions[Parent],Positions[I]);
+            }
+            Line.LineSides.SetNum(Runtime.Num());
+            BuildLineBindSides(Line.GetNode().Particles,bLineA?X:Y,bLineA?Y:X,Surface.GetNode().Faces,
+                Line.LineSides[bLineA?Pair.Y:Pair.X]);
+            continue;
+        }
         auto Record=[](float& Left,float& Right,float Gap)
         {
             // Keep a small positive target at exact coincidences.
@@ -224,7 +426,9 @@ void FAnimNode_UCSJointBones::SolveMutualContacts(TArray<FAnimNode_UCSBones::FSi
         auto& Input=ContactInputs[Index];
         Input.Position=Group.ContactPositions;
         Input.BindClearanceCm=Group.BindClearance;
+        Input.LineSides=Group.LineSides;
         Input.BindScale=float(Frame.Scale);
+        Input.BindOrientation=Frame.World.GetDeterminant()<0.?-1.f:1.f;
         Input.bBoneClothSurface=Node.Mode==EUCSBoneMode::BoneCloth;
         Input.PhysicalPosition=Group.ContactOld;
         Input.Friction=Group.ContactFriction;

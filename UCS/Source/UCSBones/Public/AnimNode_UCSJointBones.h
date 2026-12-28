@@ -91,6 +91,8 @@ private:
         TArray<float> ContactDepth, ContactFriction;
         // Per primitive reference clearance in cm. Only used by paired cloth surfaces.
         TArray<TArray<float>> BindClearance;
+        // Line team only. Each partner table is indexed by line vertex, then face.
+        TArray<TArray<int8>> LineSides;
 #if WITH_EDITOR
         TArray<FVector> AnimatedTargets;
         TArray<FUCSContactShape> RenderShapes;

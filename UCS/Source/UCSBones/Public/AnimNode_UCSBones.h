@@ -220,6 +220,8 @@ struct UCSBONES_API FAnimNode_UCSBones : public FAnimNode_SkeletalControlBase
     virtual void ResetDynamics(ETeleportType InTeleportType) override;
     virtual void CacheBones_AnyThread(const FAnimationCacheBonesContext& Context) override;
 #if WITH_EDITOR
+    virtual bool NeedsOnInitializeAnimInstance() const override { return true; }
+    virtual void OnInitializeAnimInstance(const FAnimInstanceProxy* Proxy, const UAnimInstance* Instance) override;
     void RebuildParameterFixture(const FBoneContainer& Bones) { InitializeBoneReferences(Bones); ResetDynamics(ETeleportType::ResetPhysics); }
     void BuildPreviewTopology(const FBoneContainer& Bones, FUCSPreviewTopology& Out) const;
     void CollectSimulatedBoneNames(const FBoneContainer& Bones, TSet<FName>& OutBoneNames) const;
@@ -236,6 +238,14 @@ private:
     FVector PreviousPlanarSigns = FVector::OneVector;
     EUCSBonePlane PreviousPlane = EUCSBonePlane::Off;
     bool bPausedByZeroWeight = false;
+    // Display history only. Never used to integrate a particle or project a contact.
+    struct FSurfaceHistory
+    {
+        FQuat4f Raw = FQuat4f(0,0,0,0);
+        FVector3f Direction = FVector3f::ZeroVector;
+        float Twist = 0.f, Remaining = 0.f;
+        bool bThin = false;
+    };
     struct FParticle
     {
         FCompactPoseBoneIndex Bone{INDEX_NONE};
@@ -250,6 +260,7 @@ private:
         bool bSpringCollision = false;
         FVector Position = FVector::ZeroVector, Previous = FVector::ZeroVector, LastTarget = FVector::ZeroVector;
         FQuat InitialRotation = FQuat::Identity, LastTargetRotation = FQuat::Identity;
+        FSurfaceHistory Surface;
     };
     struct FCrossLink { int32 A, B; float RestLength; };
     friend struct FAnimNode_UCSJointBones;
@@ -302,7 +313,7 @@ private:
         bool bPlanar=false, bSpring=false;
         FVector PlaneNormal, ContactPlaneNormal, Signs;
         double Scale=1., DisplayWeight=1.;
-        float Step=0;
+        float Step=0, DisplayDt=0;
         double PrevFrame=0, PreviousUpdate=0;
         int32 Count=0;
         TArray<FTransform,TInlineAllocator<64>> Poses;
@@ -317,7 +328,7 @@ private:
     bool PrepareSimulationSpace(FTransform World, FSimulationFrame& Frame, FVector& Motion, bool& bRestart);
     void PrepareSimulationParticles(FSimulationFrame& Frame, const FVector& Motion, bool bRestart, float Dt);
     void WrapSimulationClock();
-    void ComputeSimulationBoneTransforms(const FSimulationFrame& Frame, TArray<FTransform>& OutComponentSpaceTransforms) const;
+    void ComputeSimulationBoneTransforms(const FSimulationFrame& Frame, TArray<FTransform>& OutComponentSpaceTransforms);
     void BuildMutualContactTopology(TArray<FIntPoint>& OutEdges, TArray<uint8>& OutFixed,
         TArray<uint8>& OutPaint, TArray<float>& OutDepth) const;
     void AdvanceSimulationStep(FSimulationFrame& Frame);

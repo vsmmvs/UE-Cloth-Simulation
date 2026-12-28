@@ -67,6 +67,7 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
     TArray<FIntPoint> Edges;
     TArray<float> Depth, Friction;
     TArray<TArray<float>> BindClearance;
+    TArray<TArray<int8>> LineSides;
     TArray<FVector> OldPositions, LastRender, PredictedWorld;
     TArray<FVector3f> ContactPositions, ContactOld, Predicted;
 
@@ -114,7 +115,10 @@ struct UUCSMutualCollisionSubsystem::FPreparedBone
         Input.Position = ContactPositions;
         Input.bBoneClothSurface = !Frame.bSpring;
         Input.BindClearanceCm = BindClearance;
+        Input.LineSides = LineSides;
         Input.BindScale = float(Frame.Scale);
+        // ToSolver restores the component reflection for planar bones.
+        Input.BindOrientation = ComponentTransform.GetDeterminant()<0. ? -1.f : 1.f;
         Input.PhysicalPosition = ContactOld;
         Input.Fixed = Fixed;
         Input.PaintAttributes = Paint;
@@ -796,7 +800,7 @@ bool UUCSMutualCollisionSubsystem::AdvanceGroup(FActorSlots& ActorSlots, TArrayV
     }
 
     // A hybrid group can reorder the members of a compiled bone group.
-    // Restore only limits for pairs which belong to that same owner.
+    // Restore only limits and side tables for pairs belonging to that same owner.
     for (const auto* Node : Nodes)
     {
         const auto* Joint=Node->MutualRuntime.Get();
@@ -810,6 +814,17 @@ bool UUCSMutualCollisionSubsystem::AdvanceGroup(FActorSlots& ActorSlots, TArrayV
             Bones[B]->BindClearance.SetNum(Members.Num()+Bones.Num());
             Bones[A]->BindClearance[Members.Num()+B]=Joint->Runtime[Pair.X].BindClearance[Pair.Y];
             Bones[B]->BindClearance[Members.Num()+A]=Joint->Runtime[Pair.Y].BindClearance[Pair.X];
+            auto RestoreSides=[&](int32 Line,int32 Surface,int32 Source,int32 Partner)
+            {
+                const auto& Tables=Joint->Runtime[Source].LineSides;
+                if (!Tables.IsValidIndex(Partner) || Tables[Partner].IsEmpty()) return;
+                auto& Remapped=Bones[Line]->LineSides;
+                Remapped.SetNum(Members.Num()+Bones.Num());
+                auto& Table=Remapped[Members.Num()+Surface];
+                if (Table.IsEmpty()) Table=Tables[Partner];
+            };
+            RestoreSides(A,B,Pair.X,Pair.Y);
+            RestoreSides(B,A,Pair.Y,Pair.X);
         }
     }
 
