@@ -1,0 +1,77 @@
+UCS (UE Cloth Simulation) License Agreement
+Version 1.0
+
+Copyright (c) 2026-2027 vsmmvs. All rights reserved.
+
+This agreement covers the UCS plugin, including its source code and compiled
+forms (the "Software"), made available by vsmmvs in the official repository:
+https://github.com/vsmmvs/UE-Cloth-Simulation
+
+1. Free personal use
+
+You may download, copy, study, compile, modify and use the Software free of
+charge as an individual for personal, non-commercial purposes, including
+learning, research and hobby projects.
+
+You may publicly show and distribute your non-commercial work, including
+rendered videos and free game builds. You may include compiled UCS runtime
+code only as an integrated part of the finished project. Recipients must
+not receive UCS as a separately reusable plugin or development tool.
+
+2. Commercial use and GitHub source code
+
+A valid license for UCS purchased through the official Fab listing is
+required for commercial use, including development for sale, paid client
+work, advertising and other commercial production.
+
+If you hold that license, vsmmvs expressly grants you the right to download,
+compile, modify and use UCS source code from the official GitHub repository
+in commercial projects. You may distribute finished projects incorporating
+your builds under the same conditions that apply to your licensed Fab copy.
+You do not have to use the binaries supplied by Fab.
+
+This additional permission comes from vsmmvs. It applies to GitHub versions
+of UCS released under this agreement. Your Fab license determines the scope
+of authorized use, including users, seats, collaboration and distribution.
+This permission does not amend the Fab agreement or expand the number of
+licensed users. No separate GitHub purchase or additional royalty to
+vsmmvs is required. Downloading or forking the repository alone does not
+grant commercial rights.
+
+Official UCS listing: https://www.fab.com/listings/743c2dc9-651c-4c1b-86f9-214925508d95
+Fab Standard License: https://www.fab.com/eula
+
+3. Modifications and redistribution
+
+Subject to applicable law, the rights granted by GitHub's Terms of Service
+(including viewing and forking on GitHub), and any permissions under your
+applicable Fab license, you may not:
+
+- Sell, sublicense, share or redistribute UCS as a standalone product,
+  whether free of charge or for payment.
+- Publish or redistribute UCS source code, compiled plugins or reusable
+  copies bundled with templates or other development tools.
+- Repackage, rename or rebrand UCS for resale or redistribution.
+- Remove or alter copyright or ownership notices in the Software.
+
+These restrictions apply to both original and modified copies. You may
+share the link to the official repository. Project collaboration permitted
+by the applicable Fab license remains permitted.
+
+4. Ownership and credit
+
+The respective rights holders retain their rights in the original Software.
+All rights not expressly granted are reserved. Credit in finished projects
+is appreciated but optional. This license grants no rights to Unreal Engine,
+third-party materials, or the models and media used in demonstrations.
+
+5. Warranty and liability
+
+To the extent permitted by applicable law, the Software is provided as is,
+without express or implied warranties, including warranties of fitness for
+a particular purpose, merchantability or non-infringement. To the same
+extent, the rights holders are not liable for any claims, damages or losses
+arising from the use of or inability to use the Software.
+
+The English text of this agreement governs. LICENSE_CN.md is a translation
+for convenience.

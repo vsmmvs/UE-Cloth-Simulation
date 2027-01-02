@@ -1,112 +1,84 @@
-<p align="right">
-  <a href="README.md">简体中文</a> | <strong>English</strong>
-</p>
+<p align="right"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-# UE Cloth Simulation (UCS) — v1.3.8
+# UE Cloth Simulation (UCS)
 
-![UE Cloth Simulation Cover](Docs/Media/00_Fab_ListingCover_UCS_1920x1080.png)
+![UE 5.8](https://img.shields.io/badge/Unreal_Engine-5.8-24292F?logo=unrealengine) ![Win64](https://img.shields.io/badge/Platform-Win64-1368A5) ![C++](https://img.shields.io/badge/C%2B%2B-Native-395A83) [![Personal use](https://img.shields.io/badge/Personal-Noncommercial-167C68)](LICENSE) [![Commercial license](https://img.shields.io/badge/Commercial-Fab-B95021)](https://www.fab.com/listings/743c2dc9-651c-4c1b-86f9-214925508d95)
 
-**UE Cloth Simulation (UCS)** is an open-source, native C++ cloth physics plugin for **Unreal Engine 5.8 (Windows x64)** providing **Bone Cloth**, **Bone Spring**, **Full Two-Way Mutual Collision (Bone ↔ Bone, Mesh ↔ Mesh, Bone/Spring ↔ Mesh)**, **Skeletal Mesh Cloth**, and the **v1.3.1 Offline Bone Cloth & Bone Spring Animation Baker (0 ms runtime physics cost)** with zero external third-party runtime dependencies.
+**Simulate hair, accessories and garments in Unreal Engine.** Run secondary motion live in the Animation Blueprint or bake bone motion into a standard animation sequence for playback.
 
-[Chinese User Guide (v1.3.8, includes Baking Tutorial)](Docs/UCS_User_Guide_CN.md) · [English User Guide](Docs/UCS_User_Guide_EN.md) · [Report an Issue / Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
+**[Get UCS on Fab](https://www.fab.com/listings/743c2dc9-651c-4c1b-86f9-214925508d95)** · [User guide](Docs/UCS_User_Guide_EN.md) · [Releases](https://github.com/vsmmvs/UE-Cloth-Simulation/releases) · [Support](https://github.com/vsmmvs/UE-Cloth-Simulation/issues)
 
----
+![UCS bone cloth, springs and mesh cloth](Docs/Media/00_Fab_ListingCover_UCS_1920x1080.png)
 
-## Changes in v1.3.8
+> [!IMPORTANT]
+> **Free for personal, non-commercial use. A valid UCS license purchased on Fab also covers commercial use of this GitHub source, including your modifications.**
+> You can ship integrated projects. Standalone resale and redistribution of the plugin or source are prohibited. [Compare permissions](#licensing) · [LICENSE](LICENSE)
 
-- Improve contact response near pinned roots during fast leg raises and reduce extreme compression and stretching in adjacent bone segments.
-- Suppress abrupt local twist when automatically generated triangles flatten. The correction acts on output orientation and preserves simulated positions and swing direction.
-- Account for both thickness profiles when pairing a chain with a sheet. Increase the target gap gradually with distance from the anchor to reduce pressure from short ribbons.
+## Motion demos
 
-Rebuild both UCSBones and UCSBonesEditor when upgrading.
+[▶ High kick · 5 seconds](Docs/Media/01_High_Kick.mp4) · [▶ Rapid spin · 5 seconds](Docs/Media/02_Rapid_Spin.mp4)
 
-### High-speed collision demos
+Both sides use the same motion and 24 chains of eight joints each. Capsule collisions are off on the left and on the right. Watch the blue surface pass the orange collider at full speed and again at quarter speed.
 
-[Leg raise · 5 seconds](Docs/Media/01_High_Kick.mp4) · [Rapid spin · 5 seconds](Docs/Media/02_Rapid_Spin.mp4)
+![Capsule collision comparison during a kick and a spin](Docs/Media/High_Speed_Comparison.jpg)
 
-Both panels use the same motion and 24 chains of 8 joints each. Capsule collision is disabled on the left and enabled on the right. Blue shows the bone-driven surface and orange shows the collider. Each clip includes a real-time pass and a quarter-speed replay.
+<details>
+<summary>View hair, spring, mutual collision and skirt comparisons</summary>
 
-![Collision comparison during a leg raise and a spin](Docs/Media/High_Speed_Comparison.jpg)
-
-## Changes in v1.3.4
-
-Fixes a preview-only failure after recompiling an open Animation Blueprint. During EditorPreview initialization, UCS restores the generated pairing data from the new class defaults. The runtime path and authored node settings are unchanged.
-
-For bone cloth, direct pairs between a chain without faces and a triangulated surface now test segment interiors and use the reference pose to select the contact side. Existing surface pairs keep their previous solver. Rebuild both modules together.
-
-Compile the Animation Blueprint and select a node in its preview to see direct partners, including incoming references. A → B and B → C do not create A ↔ C. Add A or C to the other node’s list for that contact. The list shows compiled pairs. Yellow spheres show particle radii.
-
-## Changes in v1.3.3
-
-Bone cloth now batches bounds tests and contact activation and indexes small surface pairs directly. Body collision reuses conservative bounds within one solve and checks again when endpoints leave the region. Existing thickness, substep and convergence settings apply. Rebuild both runtime and editor modules together.
-
-## Changes in v1.3.2
-
-- Bound bone cloth contact distances using local reference clearance and allow more room near free ends. Fix near-pin amplification, missed substep contacts and visible displacement at zero blend weight.
-- Validate prebuilt mesh constraints, reseed equipment colliders after reset and synchronize substep sampling.
-- Check bake inputs, retain node identifiers in the temporary Blueprint and check track and package writes. Bake to a copy and inspect the compressed pose first.
-
-## What's New in v1.3.1: Offline Bone Cloth & Bone Spring Baking
-
-- **0 ms Runtime Physics Cost**: Deterministically bake Bone Cloth, Bone Spring, mutual bone-chain collisions, and static body colliders straight into native `AnimSequence` assets—ideal for indie game performance optimization, crowds, cinematics, and idle/locomotion loops.
-- **5 Editor Entry Points**: Main menu **Tools → UCS**, AnimBlueprint Editor toolbar button, Animation Editor toolbar button, and Content Browser right-click on `AnimBlueprint` or `AnimSequence` (single & multi-select batch).
-- **3D Virtual Velocity & Extra Wind**: Inject 3-axis `VirtualVelocity (cm/s)` (Component-Local or World Space) into in-place animations, automatically accumulate `Root Motion`, and layer temporary bake-time wind without modifying your AnimBP.
-- **Seamless Looping Pre-Roll & Seam Blending**: Pre-roll loop cycles before capture and smoothly converge end-to-start residuals to eliminate loop pop.
-- **Zero-Weight Pause & Safe Transient Rewire**: Automatically bypasses test `SequencePlayer` nodes in transient memory when baking (never mutating your `.uasset`), and pauses physics cleanly at `0 ms` when node `BlendWeight == 0`.
-
----
-
-## Key Features
-
-| Feature | Description |
+| Long hair | Single-bone spring |
 | --- | --- |
-| **Bone Cloth** | AnimGraph-driven bone-chain cloth simulation for hair, ribbons, tails, capes, and bone-driven skirts, with line, sequential open/loop cross-links, proximity mesh connections, and depth-graded parameter curves. |
-| **Offline Bone Cloth & Spring Baking** | Deterministic offline baker supporting Full Sequence Copy, Overwrite Source, and Physics Bones Only modes, batch baking, 3D virtual velocity, loop seam blending, and Blueprint/Python automation (`UUCSBoneBakeLibrary`). |
-| **Full Two-Way Mutual Collision** | Two-way contact solving across **Bone ↔ Bone**, **Mesh ↔ Mesh**, and **Bone/Spring ↔ Mesh** while preserving each node/component's independent physics settings via one-sided setup. |
-| **Bone Spring** | Secondary spring-damper bounce for soft ornaments and local bones with configurable spring power, displacement limits, normal-axis constraints, and static collider contacts. |
-| **Skeletal Mesh Cloth** | Author garment cloth assets directly from Skeletal Mesh LOD0 sections/islands (or FBX source parts) using the built-in interactive **Mesh Proxy Painter** with Fixed/Move/Invalid/Motion-Limit brushes. |
-| **Static Body Colliders** | Combine multiple Physics Assets containing bone-bound spheres, capsules, and tapered capsules. Includes dedicated editor tools for creating empty collider assets and synchronized left/right mirrored colliders. |
-| **Physics Presets & Controls** | Reusable bone and mesh physics preset Data Assets, visibility & distance culling, zero-weight pause, stop-motion frame-rate presentation, take recording, and runtime Blueprint controls. |
+| ![Hair](Docs/Media/01_Hero_HairFlow_1920x1080.png) | ![Spring](Docs/Media/04_Showcase_BoneSpring_1920x1080.png) |
+| **Mutual collision** | **Skirt cross-links and leg colliders** |
+| ![Mutual contacts](Docs/Media/02_Compare_MutualCollision_1920x1080.png) | ![Skirt](Docs/Media/03_Compare_Skirt_CrossLink_Collider_1920x1080.png) |
 
----
+</details>
 
-## Showcase Previews (Official UE 5.8)
+## Choose a workflow
 
-| Mutual Bone-Chain Collision (OFF vs ON) | Skirt Cross-Link & Leg Collider Comparison |
-| :---: | :---: |
-| ![Mutual Collision](Docs/Media/02_Compare_MutualCollision_1920x1080.png) | ![Skirt Comparison](Docs/Media/03_Compare_Skirt_CrossLink_Collider_1920x1080.png) |
+| Goal | Starting point |
+| --- | --- |
+| Animate hair, ribbons or a rigged skirt | **Bone Cloth** follows chains. Use separate lines for hair or cross-link neighboring chains for skirts. [Bone setup](Docs/UCS_User_Guide_EN.md#2-bone-cloth--bone-spring-setup) |
+| Add bounce to an accessory | **Bone Spring** controls how a single bone returns to its animated position and how far it can move. |
+| Paint pinned regions on a garment | **Mesh Cloth** uses material sections or connected regions. Set motion limits with the proxy painter. |
+| Keep a skirt off the legs or let hair push against a cape | Bind **body colliders** to bones. **Mutual collision** supports pairs of bone groups, meshes and mixed groups. |
+| Reuse a take in a cinematic | **Offline baking** writes cloth and spring bone tracks to an `AnimSequence`. Disable the corresponding live solve during playback. |
 
-| Flowing Hair Bone Cloth | Bone Spring Dynamics |
-| :---: | :---: |
-| ![Hair Flow](Docs/Media/01_Hero_HairFlow_1920x1080.png) | ![Bone Spring](Docs/Media/04_Showcase_BoneSpring_1920x1080.png) |
+The [user guide](Docs/UCS_User_Guide_EN.md) covers presets, collider mirroring, mesh painting and runtime controls. See also the [Chinese guide](Docs/UCS_User_Guide_CN.md) for batch baking.
 
----
+## Build from source
 
-## Installation (Source Build)
+This checkout targets **UCS v1.3.8 · UE 5.8 · Win64**. Install Visual Studio 2022 with the Game development with C++ workload. For a Blueprint-only project, add an empty C++ class in the editor first. Close the editor.
 
-This repository distributes **v1.3.8 pure C++ source** (no `Binaries/`), compatible with **Official Epic Launcher UE 5.8** as well as **custom source builds of UE 5.8** (such as MooaToon 5.8). Requires Visual Studio 2022 with the C++ Game Development workload.
+1. Copy the [UCS](UCS/) folder into your project's `Plugins/` directory. Check for `<Project>/Plugins/UCS/UCS.uplugin`. Putting a source-only plugin in the engine directory can prevent startup compilation.
+2. Open the `.uproject` and accept the build prompt, or build your project's Editor target in your IDE. Rebuild both `UCSBones` and `UCSBonesEditor` when upgrading.
+3. Enable **UE Cloth Simulation (UCS)** in **Edit → Plugins** and restart if prompted. Right-click in an Animation Blueprint's AnimGraph and search for `UCS` to find the bone dynamics node.
+4. Configure one chain and play a turn to check the motion of the hair tips. For a Fab installation, follow the instructions for that version. Keep only one active installation per project.
 
-> **Important**: Copy `UCS/` into **`<YourProject>/Plugins/UCS/`** — **do NOT place pure source directly into `Engine/Plugins/`**, as Unreal Engine refuses to auto-compile engine-directory plugins at startup (`Engine modules cannot be compiled at runtime`).
+## Licensing
 
-1. Clone or download this repository and copy the **`UCS/`** folder into **`<YourProject>/Plugins/UCS/`** (verify path `<YourProject>/Plugins/UCS/UCS.uplugin`).
-2. If your project is Blueprint-only, add a single empty C++ class from the editor first to convert it to a C++ project, then close the editor.
-3. Open your `.uproject` and click **Yes** when prompted to compile `UCSBones` and `UCSBonesEditor` (or generate VS project files and build from your IDE).
-4. Open **Edit → Plugins** and ensure **UE Cloth Simulation (UCS) v1.3.8** is enabled.
+| Use | Free personal license | Valid Fab purchase |
+| --- | :---: | :---: |
+| Personal study, research, compilation and modification | ✅ | ✅ |
+| Release a personal non-commercial video or free non-commercial game | ✅ | ✅ |
+| Use GitHub source for commercial games, films or ads | ❌ | ✅ |
+| Commercial studio work or paid commissions | ❌ | ✅ |
+| Ship your own runtime build integrated into a commercial product | ❌ | ✅ |
+| Resell, rebrand for sale or publicly redistribute the plugin or source | ❌ | ❌ |
 
-For full documentation, see [Chinese User Guide (v1.3.8)](Docs/UCS_User_Guide_CN.md) or [English User Guide](Docs/UCS_User_Guide_EN.md).
+**I bought UCS on Fab. Do I need to buy the GitHub version?** No. There is no additional purchase or royalty to the UCS author. For GitHub versions released under this agreement, vsmmvs extends commercial permission to Fab license holders. Your [Fab terms](https://www.fab.com/eula) govern users, seats, collaboration and distribution.
 
----
+**Can a solo developer use the free license for a paid game?** Development for sale is commercial. [Get a license on Fab](https://www.fab.com/listings/743c2dc9-651c-4c1b-86f9-214925508d95) before starting commercial use. Both Fab Personal and Professional pricing tiers allow commercial use under the applicable license.
 
-## Technical Overview
+**Can I edit the source or share my project?** You may modify UCS within your license. Remove reusable UCS code and plugins from public project files and link to the official repository. Forks permitted by GitHub and project collaboration permitted by Fab remain available.
 
-- **Version**: `v1.3.8` (Chinese localized editor UI & baking workflow)
-- **Code Modules**: `UCSBones` (Runtime), `UCSBonesEditor` (UncookedOnly / Editor)
-- **Supported Engine**: Official Unreal Engine 5.8 (Windows x64) and compatible UE 5.8 source builds
-- **1.3.8 validation**  Both modules were compiled and loaded in MooaToon 5.8.4 Win64 Editor. Animation baking was checked. Game Development and Shipping builds on stock UE have not been revalidated for this revision.
-- **Third-Party Dependencies**: None (100% native Unreal Engine C++)
+**Is credit required?** Credits in finished work are optional. Keep copyright notices in the source. See the [LICENSE](LICENSE) or [Chinese translation](LICENSE_CN.md).
 
----
+## Version and roadmap
+
+**v1.3.8** improves stretching during fast movement, local twist on flattened surfaces and contact between short ribbons and skirts. [Previous release notes](https://github.com/vsmmvs/UE-Cloth-Simulation/blob/48b50e59754c6c3aa0c07c3e4f9799634abf56d5/README_EN.md#changes-in-v138)
+
+Both modules were built and loaded in MooaToon 5.8.4 Win64 Editor, and animation baking was checked. Stock engine Game Development and Shipping builds have not been revalidated for this revision. UE 5.9 support is [planned](https://github.com/vsmmvs/UE-Cloth-Simulation/issues/1#issuecomment-8272605166) with no release date yet.
 
 ## Support
 
-For bug reports, questions, or feature requests, please open an issue on [GitHub Issues](https://github.com/vsmmvs/UE-Cloth-Simulation/issues).
+Include your UE and UCS versions, simulation type, steps to reproduce and an on/off comparison of the same motion in [GitHub Issues](https://github.com/vsmmvs/UE-Cloth-Simulation/issues). Keep private projects, purchase credentials and restricted character assets out of public reports.
